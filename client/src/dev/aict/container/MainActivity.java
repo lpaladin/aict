@@ -131,6 +131,11 @@ public final class MainActivity extends Activity {
     private WebView createWebView() {
         WebView w = new ContextWebView();
         WebSettings settings = w.getSettings();
+        settings.setSupportZoom(true);
+        settings.setBuiltInZoomControls(true);
+        settings.setDisplayZoomControls(false);
+        settings.setUseWideViewPort(true);
+        settings.setLoadWithOverviewMode(true);
         settings.setJavaScriptEnabled(true); settings.setDomStorageEnabled(true);
         settings.setSupportMultipleWindows(true); settings.setJavaScriptCanOpenWindowsAutomatically(true);
         settings.setMediaPlaybackRequiresUserGesture(false);
@@ -146,7 +151,8 @@ public final class MainActivity extends Activity {
                 }));
             }
         }, "AICTNative");
-        final boolean contextAtDocumentStart = installCopyContext(w);
+        final boolean contextAtDocumentStart = installDocumentScript(w, "webview-copy-context.js");
+        final boolean zoomAtDocumentStart = installDocumentScript(w, "webview-force-zoom.js");
         try {
             String sdk = asset("phone.js");
             Class<?> compat = Class.forName("androidx.webkit.WebViewCompat");
@@ -170,6 +176,10 @@ public final class MainActivity extends Activity {
                 if (!contextAtDocumentStart) {
                     try { view.evaluateJavascript(asset("webview-copy-context.js"), null); }
                     catch (IOException e) { android.util.Log.w("AICT", "Copy context script unavailable", e); }
+                }
+                if (!zoomAtDocumentStart) {
+                    try { view.evaluateJavascript(asset("webview-force-zoom.js"), null); }
+                    catch (IOException e) { android.util.Log.w("AICT", "Page zoom script unavailable", e); }
                 }
                 CookieManager.getInstance().flush();
                 updateTabs();
@@ -280,14 +290,14 @@ public final class MainActivity extends Activity {
         if(code==903)grantWebPermission();
         if(code==904&&locationCallback!=null){locationCallback.invoke(locationOrigin,checkSelfPermission("android.permission.ACCESS_FINE_LOCATION")==PackageManager.PERMISSION_GRANTED||checkSelfPermission("android.permission.ACCESS_COARSE_LOCATION")==PackageManager.PERMISSION_GRANTED,false);locationCallback=null;}
     }
-    private boolean installCopyContext(WebView view) {
+    private boolean installDocumentScript(WebView view, String name) {
         try {
             Class<?> compat = Class.forName("androidx.webkit.WebViewCompat");
             compat.getMethod("addDocumentStartJavaScript", WebView.class, String.class, Set.class)
-                .invoke(null, view, asset("webview-copy-context.js"), Collections.singleton("*"));
+                .invoke(null, view, asset(name), Collections.singleton("*"));
             return true;
         } catch (Exception e) {
-            android.util.Log.w("AICT", "Copy context will load after navigation", e);
+            android.util.Log.w("AICT", name + " will load after navigation", e);
             return false;
         }
     }
