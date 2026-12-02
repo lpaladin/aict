@@ -106,18 +106,19 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             self.config['forward_ports_by_user'] = {'other': [port]}
             with self.assertRaises(asyncssh.ChannelOpenError):
                 await self.ssh.open_connection('127.0.0.1', port)
-            self.config['forward_ports_by_user']['test'] = [port]
-            with self.assertRaises(asyncssh.ChannelOpenError):
-                await self.ssh.open_connection('localhost', port)
-            async with await self.ssh.forward_local_port('127.0.0.1', 0, '127.0.0.1', port) as forward:
-                reader, writer = await asyncio.open_connection('127.0.0.1', forward.get_port())
-                try:
-                    writer.write(b'media')
-                    await writer.drain()
-                    self.assertEqual(await asyncio.wait_for(reader.readexactly(4), 3), b'medi')
-                finally:
-                    writer.close()
-                    await writer.wait_closed()
+            for rules in ({'test': [port]}, {'*': [port]}, {'*': '*'}):
+                self.config['forward_ports_by_user'] = rules
+                with self.assertRaises(asyncssh.ChannelOpenError):
+                    await self.ssh.open_connection('localhost', port)
+                async with await self.ssh.forward_local_port('127.0.0.1', 0, '127.0.0.1', port) as forward:
+                    reader, writer = await asyncio.open_connection('127.0.0.1', forward.get_port())
+                    try:
+                        writer.write(b'media')
+                        await writer.drain()
+                        self.assertEqual(await asyncio.wait_for(reader.readexactly(4), 3), b'medi')
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
 
     async def echo(self, request):
         return web.Response(body=await request.read(), headers={'Set-Cookie': 'session=test; HttpOnly'})

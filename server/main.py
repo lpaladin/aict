@@ -217,7 +217,12 @@ class SSHServer(asyncssh.SSHServer):
         if dest_port in {self.config['http_port'], self.config['control_port'], self.config['proxy_port']}:
             return True
         username = self.conn.get_extra_info('username')
-        return dest_port in self.config.get('forward_ports_by_user', {}).get(username, ())
+        forward_ports = self.config.get('forward_ports_by_user', {})
+        global_ports = forward_ports.get('*', ())
+        return 1 <= dest_port <= 65535 and (
+            global_ports == '*' or dest_port in global_ports
+            or dest_port in forward_ports.get(username, ())
+        )
 
 
 async def pump(reader, writer):
@@ -319,11 +324,12 @@ async def serve(args):
     config = json.loads((ROOT / '.secrets/server.json').read_text('utf-8'))
     forward_ports = config.get('forward_ports_by_user', {})
     if not isinstance(forward_ports, dict) or any(
-        not isinstance(ports, list) or any(type(port) is not int or not 1 <= port <= 65535
-                                          for port in ports)
-        for ports in forward_ports.values()
+        not (username == '*' and ports == '*')
+        and (not isinstance(ports, list)
+             or any(type(port) is not int or not 1 <= port <= 65535 for port in ports))
+        for username, ports in forward_ports.items()
     ):
-        raise ValueError('forward_ports_by_user must map SSH usernames to lists of TCP port numbers')
+        raise ValueError('forward_ports_by_user requires lists of TCP ports or a global "*": "*" rule')
     config['client_public_key'] = asyncssh.read_public_key(ROOT / '.secrets/client.pub')
     gateway = Gateway(config)
     from device_updates import DeviceUpdates

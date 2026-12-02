@@ -44,6 +44,11 @@ public final class NativeRuntime {
                             .put("features",new JSONArray(new String[]{"script.execute","script.start","task.cancel","events","file.chunks","file.contentUri","download.resume","camera.capture","camera.video","ui.action","forward.open","forward.list","forward.close"}))
                             .put("autojsRuntime", autoJs() != null)));
                         break;
+                    case "forward.open":
+                    case "forward.list":
+                    case "forward.close":
+                        reply.send(ok(id, ConnectionService.forwardFromApp(request)));
+                        break;
                     case "permissions.open":
                         new Handler(Looper.getMainLooper()).post(() -> {
                             context.startActivity(new android.content.Intent(context, PermissionsActivity.class)

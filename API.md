@@ -120,7 +120,7 @@ APK 固定的主机密钥。服务端需允许来自局域网的 UDP 18768 和 S
 `capabilities` 的 `connectionRoute` 返回 `lan`、`configured` 或空字符串（未连接）。
 
 在网关 `.secrets/server.json` 的 `forward_ports_by_user` 中登记对应 SSH 用户可访问的
-服务器本机 TCP 端口，例如 `{"aict_demo":[8096]}`。配置随网关启动加载。
+服务器本机 TCP 端口，例如 `{"aict_demo":[8096]}`。用 `{"*":"*"}` 允许所有已认证的 SSH 用户转发任意服务器回环 TCP 端口，也可用 `{"*":[445]}` 为所有用户开放指定端口。配置随网关启动加载。
 媒体服务应监听网关的 `127.0.0.1:8096`。Android 的额外端口转发默认开启。用户可在 AICT 权限中心关闭，已有的关闭设置会保留。
 
 | Agent 的 `phone_call` 方法 | 参数 | 结果 |

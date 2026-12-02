@@ -61,6 +61,15 @@ public final class ConnectionService extends Service {
     };
     private volatile boolean running;
     private volatile Session session;
+    private static volatile ConnectionService activeService;
+    private final Map<Integer, Integer> localForwards = new LinkedHashMap<>();
+    private Session forwardSession;
+
+    static Object forwardFromApp(JSONObject request) throws Exception {
+        ConnectionService service = activeService;
+        if (service == null) throw new IOException("AICT 尚未连接");
+        return service.forward(request);
+    }
     private volatile Thread worker;
     private ConnectivityManager connectivity;
     private Network observedNetwork;
@@ -239,6 +248,7 @@ public final class ConnectionService extends Service {
 
     @Override public void onCreate() {
         super.onCreate();
+        activeService = this;
         getSharedPreferences("aict", MODE_PRIVATE).registerOnSharedPreferenceChangeListener(preferenceListener);
         connectivity = getSystemService(ConnectivityManager.class);
         observedNetwork = connectivity.getActiveNetwork();
@@ -295,7 +305,6 @@ public final class ConnectionService extends Service {
                     : connectSsh(jsch, config.getString("host"), sshPort, null);
                 if (sshPort != getSshPort(this)) throw new IOException("SSH port changed; reconnecting");
                 String route = preferred == null ? "configured" : "lan";
-                Map<Integer, Integer> forwards = new LinkedHashMap<>();
                 proxyPort = ssh.setPortForwardingL("127.0.0.1", 0, "127.0.0.1", config.getInt("proxyPort"));
                 ChannelDirectTCPIP channel = (ChannelDirectTCPIP) ssh.openChannel("direct-tcpip");
                 channel.setHost("127.0.0.1");
@@ -328,7 +337,7 @@ public final class ConnectionService extends Service {
                             String id = msg.getString("id");
                             JSONObject result;
                             try {
-                                result = NativeRuntime.ok(id, forward(ssh, forwards, msg));
+                                result = NativeRuntime.ok(id, forward(msg));
                             } catch (Exception e) {
                                 result = NativeRuntime.error(id, e);
                             }
@@ -370,7 +379,14 @@ public final class ConnectionService extends Service {
         return (int) value;
     }
 
-    private Object forward(Session ssh, Map<Integer, Integer> forwards, JSONObject request) throws Exception {
+    private synchronized Object forward(JSONObject request) throws Exception {
+        Session ssh = session;
+        if (!connected || ssh == null || !ssh.isConnected()) throw new IOException("AICT 尚未连接");
+        if (forwardSession != ssh) {
+            localForwards.clear();
+            forwardSession = ssh;
+        }
+        Map<Integer, Integer> forwards = localForwards;
         if (!allowsForwarding(this)) throw new SecurityException("额外端口转发已在 AICT 权限中心关闭");
         JSONObject params = request.optJSONObject("params");
         if (params == null) params = new JSONObject();
@@ -439,6 +455,7 @@ public final class ConnectionService extends Service {
         if (session != null) session.disconnect();
         if (worker != null) worker.interrupt();
         status = "已断开";
+        if (activeService == this) activeService = null;
         super.onDestroy();
     }
     @Override public IBinder onBind(Intent intent) { return null; }
