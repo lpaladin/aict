@@ -28,10 +28,11 @@ public final class MainActivity extends Activity {
     private TextView status;
     private WebView web;
     private WebView home;
+    private VoiceTelecom voiceTelecom;
     private FrameLayout pages;
     private LinearLayout tabs;
     private TextView title;
-    private ImageButton back, forward, reload;
+    private ImageButton back, forward, reload, quickActions, allTabs;
     private LinearLayout homeChip, topBar, bottomBar;
     private TextView homeLabel;
     private ImageView connectionIcon;
@@ -45,6 +46,10 @@ public final class MainActivity extends Activity {
     // Accessed only on the Android main thread by the two activities.
     private static final ArrayDeque<String> sharedDrafts = new ArrayDeque<>();
     private static boolean deliveringSharedDraft;
+    private static String assistantRequest;
+    private static long assistantDeadline;
+    private boolean checkingAssistant;
+    private String assistantRefreshed;
     private boolean entryLoaded;
     private int appliedProxy;
     private boolean applyingProxy;
@@ -59,6 +64,7 @@ public final class MainActivity extends Activity {
             updateConnectionIndicator();
             if (ConnectionService.connected && appliedProxy != ConnectionService.proxyPort && !applyingProxy) applyProxy();
             deliverSharedDraft();
+            deliverAssistantSession();
             main.postDelayed(this, 1000);
         }
     };
@@ -112,10 +118,13 @@ public final class MainActivity extends Activity {
         pages = new FrameLayout(this); root.addView(pages, new LinearLayout.LayoutParams(-1, 0, 1));
         bottomDivider = new View(this); root.addView(bottomDivider,new LinearLayout.LayoutParams(-1,dp(1)));
         bottomBar = new LinearLayout(this); bottomBar.setGravity(Gravity.CENTER_VERTICAL); bottomBar.setPadding(dp(4),0,dp(4),0);
-        bottomBar.addView(iconButton("settings","设置",v -> startActivity(new Intent(this,PermissionsActivity.class))),new LinearLayout.LayoutParams(dp(48),dp(52)));
+        quickActions = iconButton("chevron-up", "展开快捷操作", this::showQuickActions);
+        bottomBar.addView(quickActions, new LinearLayout.LayoutParams(dp(48), dp(52)));
         tabScroll = new HorizontalScrollView(this); tabScroll.setHorizontalScrollBarEnabled(false); tabScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         tabs = new LinearLayout(this); tabs.setGravity(Gravity.CENTER_VERTICAL); tabs.setPadding(dp(2),0,dp(4),0);
         tabScroll.addView(tabs,new HorizontalScrollView.LayoutParams(-2,-1)); bottomBar.addView(tabScroll,new LinearLayout.LayoutParams(0,-1,1));
+        allTabs = iconButton("tab-list", "全部标签页", v -> showAllTabs());
+        bottomBar.addView(allTabs, new LinearLayout.LayoutParams(dp(44), dp(52)));
         root.addView(bottomBar,new LinearLayout.LayoutParams(-1,dp(52)));
         setContentView(root); applyPalette();
         home = createWebView(); addTab(home);
@@ -237,18 +246,71 @@ public final class MainActivity extends Activity {
         });
         w.setDownloadListener((url, ua, disposition, mime, length) -> {
             if (url.startsWith("blob:") || url.startsWith("data:")) {
-                w.evaluateJavascript("phone.saveUrl("+JSONObject.quote(url)+").catch(function(e){console.error(e);})",null);
+                w.evaluateJavascript("phone.saveUrl("+JSONObject.quote(url)+",{publicDownload:true}).catch(function(e){console.error(e);})",null);
             } else {
-                try { JSONObject params=new JSONObject().put("url",url).put("name",URLUtil.guessFileName(url,disposition,mime)).put("headers",new JSONObject().put("User-Agent",ua));
+                try { JSONObject params=new JSONObject().put("url",url).put("name",URLUtil.guessFileName(url,disposition,mime)).put("publicDownload",true).put("headers",new JSONObject().put("User-Agent",ua));
                     DownloadEngine.start(this,params,result->main.post(()->{
                         if(result.optString("type").equals("event"))return;
-                        String message=result.optBoolean("ok")?"下载完成："+result.optJSONObject("result").optString("path"):result.optString("error");
+                        String message = result.optString("error");
+                        if (result.optBoolean("ok")) {
+                            File saved = new File(result.optJSONObject("result").optString("path"));
+                            message = FileAccess.isPublicDownload(saved)
+                                ? "下载完成，已保存到系统「下载」"
+                                : "下载完成，可在底部「下载文件」中打开";
+                        }
                         Toast.makeText(this,message,Toast.LENGTH_LONG).show();
                     }),java.util.UUID.randomUUID().toString());
                 } catch(Exception e){status.setText(e.toString());}
             }
         });
         return w;
+    }
+
+    private void showDownloads() {
+        ArrayList<File> files = new ArrayList<>();
+        addDownloads(files, FileAccess.publicDownloads());
+        addDownloads(files, getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS));
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+            .setTitle("下载文件")
+            .setNegativeButton("关闭", null);
+        if (files.isEmpty()) {
+            dialog.setMessage("暂无可打开的下载文件");
+        } else {
+            files.sort(Comparator.comparingLong(File::lastModified).reversed()
+                .thenComparing(File::getName));
+            String[] names = files.stream().map(File::getName).toArray(String[]::new);
+            dialog.setItems(names, (list, index) -> openDownload(files.get(index)));
+        }
+        dialog.show();
+    }
+
+    private void addDownloads(List<File> files, File directory) {
+        File[] entries = directory == null ? null : directory.listFiles(file ->
+            file.isFile() && !file.getName().endsWith(".http-resume")
+                && !new File(file.getPath() + ".http-resume").exists());
+        if (entries != null) Collections.addAll(files, entries);
+    }
+
+    private void openDownload(File file) {
+        try {
+            // Only share a direct child of the download directory, even if it is a symlink.
+            File target = file.getCanonicalFile();
+            if (!file.getParentFile().getCanonicalFile().equals(target.getParentFile()) || !target.isFile()
+                    || new File(file.getPath() + ".http-resume").exists()) {
+                throw new IOException("Download unavailable");
+            }
+            Uri uri = (Uri) Class.forName("androidx.core.content.FileProvider")
+                .getMethod("getUriForFile", Context.class, String.class, File.class)
+                .invoke(null, this, getPackageName() + ".fileprovider", target);
+            String mime = getContentResolver().getType(uri);
+            startActivity(new Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, mime == null ? "application/octet-stream" : mime)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(this, "手机上没有可打开此文件的应用", Toast.LENGTH_LONG).show();
+        } catch (ReflectiveOperationException | IOException | RuntimeException e) {
+            Toast.makeText(this, "无法打开此下载文件", Toast.LENGTH_LONG).show();
+        }
     }
 
     private void applyProxy() {
@@ -332,6 +394,54 @@ public final class MainActivity extends Activity {
         deliverSharedDraft();
     }
 
+    static String queueAssistantSession() {
+        assistantRequest = java.util.UUID.randomUUID().toString();
+        assistantDeadline = SystemClock.elapsedRealtime() + 30000;
+        return assistantRequest;
+    }
+
+    static void cancelAssistantSession(String request) {
+        if (request.equals(assistantRequest)) assistantRequest = null;
+    }
+
+    private void deliverAssistantSession() {
+        String request = assistantRequest;
+        if (request == null || !hasWindowFocus() || checkingAssistant) return;
+        if (SystemClock.elapsedRealtime() >= assistantDeadline) {
+            cancelAssistantSession(request);
+            Toast.makeText(this, "语音助手未能建立新会话，请重试", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (voiceTelecom != null) voiceTelecom.end();
+        JSONObject config = ConnectionService.config;
+        if (config == null || home == null || !entryLoaded) return;
+        if (web != home || !isCodexPage(home.getUrl(), config.optString("entryUrl"))) {
+            openCodex();
+            return;
+        }
+        Uri page = Uri.parse(home.getUrl());
+        String origin = page.getScheme() + "://" + page.getEncodedAuthority();
+        String path = page.getEncodedPath();
+        if (path == null || path.isEmpty()) path = "/";
+        checkingAssistant = true;
+        home.evaluateJavascript("(location.origin===" + JSONObject.quote(origin)
+            + "&&location.pathname===" + JSONObject.quote(path)
+            + "&&window.aictVoiceChat?.openAssistantSession?.(" + JSONObject.quote(request) + "))", result -> {
+                checkingAssistant = false;
+                if (!request.equals(assistantRequest)) return;
+                if (JSONObject.quote("ready").equals(result) && hasWindowFocus()) {
+                    cancelAssistantSession(request);
+                    toggleVoiceCall();
+                } else if (("null".equals(result) || "false".equals(result)) && !request.equals(assistantRefreshed)) {
+                    assistantRefreshed = request;
+                    home.loadUrl(page.buildUpon().appendQueryParameter("aict-assistant", request).build().toString());
+                } else if (JSONObject.quote("failed").equals(result)) {
+                    cancelAssistantSession(request);
+                    Toast.makeText(this, "语音助手未能建立新会话，请重试", Toast.LENGTH_LONG).show();
+                }
+            });
+    }
+
     private void deliverSharedDraft() {
         JSONObject config = ConnectionService.config;
         String draft = sharedDrafts.peekFirst();
@@ -349,6 +459,96 @@ public final class MainActivity extends Activity {
                 deliveringSharedDraft = false;
                 if ("true".equals(result)) sharedDrafts.pollFirst();
             });
+    }
+
+    private void toggleVoiceCall() {
+        if (voiceTelecom != null) { voiceTelecom.end(); return; }
+        if (home == null) return;
+        openCodex();
+        JSONObject config = ConnectionService.config;
+        if (config == null || !isCodexPage(home.getUrl(), config.optString("entryUrl"))) {
+            Toast.makeText(this, "请等待 Codex 连线后再拨打", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 34) {
+            voiceTelecom = new VoiceTelecom(this);
+            voiceTelecom.connect();
+        } else {
+            startVoiceMedia(null);
+        }
+    }
+
+    void startVoiceMedia(VoiceTelecom caller) {
+        String url = home.getUrl();
+        JSONObject config = ConnectionService.config;
+        if (config == null || !isCodexPage(url, config.optString("entryUrl"))) {
+            if (caller != null) caller.end();
+            return;
+        }
+        Uri page = Uri.parse(url);
+        String origin = page.getScheme() + "://" + page.getEncodedAuthority();
+        String path = page.getEncodedPath();
+        if (path == null || path.isEmpty()) path = "/";
+        try {
+            String script = "(()=>{if(location.origin!==" + JSONObject.quote(origin)
+                + "||location.pathname!==" + JSONObject.quote(path)
+                + ")return false;const MIC_PROCESSOR=" + JSONObject.quote(asset("voice-mic.js"))
+                + ";return (" + asset("voice-call.js") + ");})()";
+            home.evaluateJavascript(script, result -> {
+                if ("true".equals(result)) {
+                    if (caller != null && voiceTelecom == caller) {
+                        caller.publishSpeakerState();
+                        watchVoiceMedia(caller);
+                    }
+                    else if (caller != null) home.evaluateJavascript("window.aictVoiceCall?.stop()", null);
+                } else {
+                    if (caller != null) caller.end();
+                    Toast.makeText(this, "语音需要本机 Codex 对话，请刷新后再试", Toast.LENGTH_LONG).show();
+                }
+            });
+        } catch (IOException e) {
+            if (caller != null) caller.end();
+            Toast.makeText(this, "语音通话组件加载失败", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void watchVoiceMedia(VoiceTelecom caller) {
+        main.postDelayed(() -> {
+            if (voiceTelecom != caller) return;
+            home.evaluateJavascript(
+                "window.aictVoiceCall?.active ? (window.aictVoiceCall.takeSpeakerRequest() ? 2 : 1) : 0", result -> {
+                    if (voiceTelecom != caller) return;
+                    if ("0".equals(result) || "null".equals(result)) {
+                        caller.end();
+                        return;
+                    }
+                    if ("2".equals(result)) caller.toggleSpeaker();
+                    watchVoiceMedia(caller);
+                });
+        }, 350);
+    }
+
+    void updateVoiceSpeaker(VoiceTelecom caller, boolean enabled, boolean speaker, String error) {
+        if (voiceTelecom != caller || home == null) return;
+        home.evaluateJavascript("window.aictVoiceCall?.setSpeaker("
+            + enabled + "," + speaker + "," + JSONObject.quote(error) + ")", null);
+    }
+
+    void setVoiceMuted(VoiceTelecom caller, boolean muted) {
+        if (voiceTelecom == caller && home != null)
+            home.evaluateJavascript("window.aictVoiceCall?.mute(" + muted + ")", null);
+    }
+
+    void stopVoiceMedia(VoiceTelecom caller) {
+        if (voiceTelecom != caller) return;
+        voiceTelecom = null;
+        if (home != null) home.evaluateJavascript("window.aictVoiceCall?.stop()", null);
+    }
+
+    @Override protected void onStop() {
+        if (voiceTelecom != null) voiceTelecom.end();
+        else if (home != null) home.evaluateJavascript("window.aictVoiceCall?.stop()", null);
+        super.onStop();
     }
 
     private void openCodex() {
@@ -396,6 +596,45 @@ public final class MainActivity extends Activity {
             else if(right>scroll+tabScroll.getWidth())tabScroll.smoothScrollTo(right-tabScroll.getWidth(),0);
         });
     }
+    private void showQuickActions(View anchor) {
+        android.widget.PopupMenu menu = new android.widget.PopupMenu(this, anchor, Gravity.START);
+        menu.getMenu().add("设置").setOnMenuItemClickListener(item -> {
+            startActivity(new Intent(this, PermissionsActivity.class));
+            return true;
+        });
+        menu.getMenu().add("下载文件").setOnMenuItemClickListener(item -> { showDownloads(); return true; });
+        menu.getMenu().add("AICT 语音通话").setOnMenuItemClickListener(item -> { toggleVoiceCall(); return true; });
+        menu.show();
+    }
+
+    private void showAllTabs() {
+        ArrayList<WebView> openTabs = new ArrayList<>(windows);
+        CharSequence[] labels = new CharSequence[openTabs.size()];
+        for (int i = 0; i < openTabs.size(); i++) {
+            WebView tab = openTabs.get(i);
+            labels[i] = tab == home ? "Codex" : tabTitle(tab);
+        }
+        android.widget.ArrayAdapter<CharSequence> rows = new android.widget.ArrayAdapter<CharSequence>(
+            this, android.R.layout.simple_list_item_single_choice, labels) {
+            @Override public View getView(int position, View convertView, ViewGroup parent) {
+                TextView label = (TextView)super.getView(position, convertView, parent);
+                label.setSingleLine(false);
+                label.setMinHeight(dp(52));
+                return label;
+            }
+        };
+        new AlertDialog.Builder(this)
+            .setTitle("全部标签页")
+            .setSingleChoiceItems(rows, openTabs.indexOf(web), (dialog, position) -> {
+                dialog.dismiss();
+                WebView tab = openTabs.get(position);
+                if (tab == home) openCodex();
+                else select(tab);
+            })
+            .setNegativeButton("关闭", null)
+            .show();
+    }
+
     private String tabTitle(WebView tab) { String value=tab.getTitle(); return value==null || value.trim().isEmpty()?"新标签页":value; }
     private void updateTabs() {
         if(web==null || tabs==null) return;
@@ -537,7 +776,10 @@ public final class MainActivity extends Activity {
         progressBar.setProgressTintList(ColorStateList.valueOf(accent));
         back.setImageDrawable(new LineIcon("back",muted));forward.setImageDrawable(new LineIcon("forward",muted));
         back.setBackground(touchBackground(Color.TRANSPARENT,12));forward.setBackground(touchBackground(Color.TRANSPARENT,12));reload.setBackground(touchBackground(Color.TRANSPARENT,12));
-        ImageButton settings=(ImageButton)bottomBar.getChildAt(0);settings.setImageDrawable(new LineIcon("settings",muted));settings.setBackground(touchBackground(Color.TRANSPARENT,12));
+        quickActions.setImageDrawable(new LineIcon("chevron-up", muted));
+        quickActions.setBackground(touchBackground(Color.TRANSPARENT, 12));
+        allTabs.setImageDrawable(new LineIcon("tab-list", muted));
+        allTabs.setBackground(touchBackground(Color.TRANSPARENT, 12));
         for(TabItem item:tabItems.values())item.close.setBackground(touchBackground(Color.TRANSPARENT,12));
         getWindow().setStatusBarColor(surface);getWindow().setNavigationBarColor(surface);
         int flags=getWindow().getDecorView().getSystemUiVisibility();
@@ -610,9 +852,24 @@ public final class MainActivity extends Activity {
         @Override public void draw(Canvas c){
             Rect b=getBounds();c.save();c.translate(b.left,b.top);c.scale(b.width()/24f,b.height()/24f);
             if(kind.equals("back")||kind.equals("forward")){if(kind.equals("forward")){c.translate(24,0);c.scale(-1,1);}line(c,14.5f,5,7.5f,12);line(c,7.5f,12,14.5f,19);}
+            else if(kind.equals("chevron-up")){line(c,6,15,12,9);line(c,12,9,18,15);}
+            else if(kind.equals("tab-list")){
+                c.drawRoundRect(4,8,16,20,2,2,paint);
+                Path outline = new Path();
+                outline.moveTo(8,5); outline.quadTo(8,4,10,4);
+                outline.lineTo(18,4); outline.quadTo(20,4,20,6);
+                outline.lineTo(20,16); outline.quadTo(20,17,19,17);
+                c.drawPath(outline,paint);
+            }
             else if(kind.equals("close")){line(c,8,8,16,16);line(c,16,8,8,16);}
             else if(kind.equals("stop")){c.drawRoundRect(6,6,18,18,2,2,paint);}
             else if(kind.equals("reload")){c.drawArc(4.5f,4.5f,19.5f,19.5f,42,290,false,paint);line(c,19.5f,4,19.5f,9);line(c,19.5f,9,14.5f,9);}
+            else if (kind.equals("downloads")) {
+                line(c, 12, 4, 12, 15);
+                line(c, 8, 11, 12, 15);
+                line(c, 12, 15, 16, 11);
+                c.drawRoundRect(4, 17, 20, 21, 1, 1, paint);
+            }
             else if(kind.equals("globe")){c.drawCircle(12,12,8,paint);c.drawOval(8,4,16,20,paint);line(c,4,12,20,12);}
             else if(kind.equals("connection-dot")){
                 paint.setStyle(Paint.Style.FILL);
@@ -628,6 +885,13 @@ public final class MainActivity extends Activity {
                 c.drawRoundRect(2, 15.5f, 9, 21.5f, 1.5f, 1.5f, paint);
                 c.drawRoundRect(15, 15.5f, 22, 21.5f, 1.5f, 1.5f, paint);
                 paint.setStyle(Paint.Style.STROKE);
+            }
+            else if(kind.equals("phone")){
+                Path p = new Path();
+                p.moveTo(4,5); p.lineTo(7,3); p.lineTo(11,8); p.lineTo(8,11);
+                p.quadTo(10,15,14,17); p.lineTo(17,14); p.lineTo(22,18);
+                p.lineTo(20,21); p.cubicTo(17,24,10,20,6,15); p.quadTo(1,8,4,5);
+                p.close(); c.drawPath(p,paint);
             }
             else if(kind.equals("settings")){
                 c.drawCircle(12,12,3,paint);Path p=new Path();

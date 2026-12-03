@@ -3,6 +3,8 @@ package dev.aict.container;
 import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
+import android.media.MediaScannerConnection;
+import android.os.Build;
 import android.os.Environment;
 import android.provider.DocumentsContract;
 import android.util.Base64;
@@ -13,6 +15,34 @@ import java.nio.charset.StandardCharsets;
 
 /** Chunked access to normal paths and Android content URIs. */
 public final class FileAccess {
+    static File publicDownloads() {
+        return Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+    }
+
+    static boolean isPublicDownload(File file) {
+        return publicDownloads().equals(file.getAbsoluteFile().getParentFile());
+    }
+
+    static void scanDownload(Context context, File file) {
+        if (isPublicDownload(file)) {
+            MediaScannerConnection.scanFile(context, new String[]{file.getAbsolutePath()}, null, null);
+        }
+    }
+
+    private static File newPublicDownload(String name) throws IOException {
+        File directory = publicDownloads();
+        if (!directory.isDirectory() && !directory.mkdirs() && !directory.isDirectory()) {
+            throw new IOException("无法创建系统下载目录");
+        }
+        int extension = name.lastIndexOf('.');
+        String stem = extension > 0 ? name.substring(0, extension) : name;
+        String suffix = extension > 0 ? name.substring(extension) : "";
+        for (int index = 0; ; index++) {
+            File candidate = new File(directory, index == 0 ? name : stem + " (" + index + ")" + suffix);
+            if (candidate.createNewFile()) return candidate;
+        }
+    }
+
     public static String location(Context context, JSONObject p) throws Exception {
         if(p.has("uri")) return p.getString("uri");
         if(p.has("treeUri")) {
@@ -24,7 +54,15 @@ public final class FileAccess {
         }
         if(p.has("path")) return new File(p.getString("path")).getAbsolutePath();
         String name=p.optString("name","download-"+System.currentTimeMillis());
-        return new File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),new File(name).getName()).getAbsolutePath();
+        name = new File(name).getName();
+        if (name.isEmpty() || name.equals(".") || name.equals("..")) {
+            name = "download-" + System.currentTimeMillis();
+        }
+        if (p.optBoolean("publicDownload") && Build.VERSION.SDK_INT >= 30
+                && Environment.isExternalStorageManager()) {
+            return newPublicDownload(name).getAbsolutePath();
+        }
+        return new File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), name).getAbsolutePath();
     }
     public static JSONObject read(Context context, JSONObject p) throws Exception {
         String path=p.has("uri")?p.getString("uri"):p.getString("path");

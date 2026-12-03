@@ -351,6 +351,27 @@ class MobileTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(history['thread']['turns'], [])
         self.assertFalse(one.rpc.call_args.args[1]['includeTurns'])
 
+    async def test_history_omits_inline_generated_image(self):
+        project = self.host.project('phone-one')
+        project.state['threads'].append({'id': 'existing', 'title': 'Existing'})
+        project.start = AsyncMock()
+        project.resumed = {'existing'}
+        message = {'type': 'agentMessage', 'text': '[成品](/artifacts/example/image.png)'}
+        image = {'type': 'imageGeneration', 'id': 'image', 'status': 'completed',
+                 'result': 'A' * 100_000, 'savedPath': '/example/image.png'}
+        project.rpc = AsyncMock(return_value={
+            'thread': {'id': 'existing', 'turns': [{'items': [message, image]}]},
+        })
+
+        history = await project.dispatch('thread/read', {
+            'threadId': 'existing', 'includeTurns': True,
+        })
+
+        self.assertEqual(history['thread']['turns'][0]['items'], [
+            message, {'type': 'imageGeneration', 'id': 'image', 'status': 'completed',
+                      'result': None, 'savedPath': '/example/image.png'},
+        ])
+
     @unittest.skipUnless(os.environ.get('AICT_TEST_LIVE_CODEX'), 'Opt-in actual Codex process test')
     async def test_actual_codex_thread_model_and_resume(self):
         one = self.host.project('phone-one')

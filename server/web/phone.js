@@ -49,21 +49,21 @@
     return () => { const group = listeners.get(name); if (group) { group.delete(listener); if (!group.size) listeners.delete(name); } };
   }
   async function saveBlob(blob, options = {}) {
-    let target = {...options}, result;
+    let target = {publicDownload: true, ...options}, result;
     const encode = slice => new Promise((resolve, reject) => {
       const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(',')[1]);
       reader.onerror = () => reject(reader.error); reader.readAsDataURL(slice);
     });
     for (let offset = 0; offset < blob.size || offset === 0; offset += 196608) {
       const chunk = blob.slice(offset, Math.min(offset + 196608, blob.size));
-      result = await call('file.write', {...target, offset, base64: await encode(chunk)});
+      result = await call('file.write', {...target, offset, downloadComplete: offset + chunk.size === blob.size, base64: await encode(chunk)});
       target = result.location.startsWith('content:') ? {uri: result.location} : {path: result.location};
     }
     return {...result, bytes: blob.size};
   }
   async function saveUrl(url, options = {}) {
     if (/^(blob:|data:)/.test(url)) return saveBlob(await (await fetch(url)).blob(), options);
-    return call('download.start', {...options, url}, 0);
+    return call('download.start', {publicDownload: true, ...options, url}, 0);
   }
   function watchScreen(listener, options = {}) {
     let stopped = false, timer;
@@ -87,7 +87,7 @@
     cancel: taskId => call('task.cancel', {taskId}),
     on,
     files: Object.freeze({read: options => call('file.read', options), write: options => call('file.write', options), list: options => call('file.list', options)}),
-    download: (url, options = {}) => call('download.start', {url, ...options}, 0),
+    download: (url, options = {}) => call('download.start', {url, publicDownload: true, ...options}, 0),
     cancelDownload: taskId => call('download.cancel', {taskId}),
     saveBlob,
     saveUrl,

@@ -14,5 +14,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Apktool download failed' }
 if ($LASTEXITCODE -ne 0) { throw 'Template extraction failed' }
 & curl.exe --noproxy '*' -f -L --retry 2 'https://repo.maven.apache.org/maven2/com/github/mwiede/jsch/0.2.26/jsch-0.2.26.jar' -o .tools/jsch.jar
 if ($LASTEXITCODE -ne 0) { throw 'SSH dependency download failed' }
+& curl.exe --noproxy '*' -f -L --retry 2 'https://repo.maven.apache.org/maven2/com/github/mwiede/jsch/0.2.26/jsch-0.2.26-sources.jar' -o .tools/jsch-sources.jar
+if ($LASTEXITCODE -ne 0) { throw 'SSH dependency source download failed' }
 & $Python tools/provision.py
 if ($LASTEXITCODE -ne 0) { throw 'Credential provisioning failed' }

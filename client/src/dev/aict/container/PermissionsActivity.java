@@ -54,6 +54,7 @@ public final class PermissionsActivity extends Activity {
         TextView forwardingHelp = new TextView(this);
         forwardingHelp.setText("开启后，本机应用可访问 Agent 开放的 127.0.0.1 端口。关闭会重连 SSH 并终止所有额外转发。");
         list.addView(forwardingHelp);
+        add("设为系统语音助手", () -> open(new Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)));
         add("SSH 连接端口", this::editSshPort);
         add("逐项申请常用权限", () -> {
             queue.clear();

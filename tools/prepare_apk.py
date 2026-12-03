@@ -40,6 +40,7 @@ for name in (
     'android.permission.ACCESS_NETWORK_STATE',
     'android.permission.FOREGROUND_SERVICE_SPECIAL_USE',
     'android.permission.REQUEST_INSTALL_PACKAGES',
+    'android.permission.MANAGE_OWN_CALLS',
     'android.permission.BLUETOOTH_CONNECT',
     'android.permission.BLUETOOTH_SCAN',
     'android.permission.USE_BIOMETRIC',
@@ -105,6 +106,21 @@ service = ET.SubElement(app, 'service', {a('name'): 'dev.aict.container.VisionSe
 intent = ET.SubElement(service, 'intent-filter')
 ET.SubElement(intent, 'action', {a('name'): 'android.accessibilityservice.AccessibilityService'})
 ET.SubElement(service, 'meta-data', {a('name'): 'android.accessibilityservice', a('resource'): '@xml/aict_vision'})
+voice=ET.SubElement(app,'service',{a('name'):'dev.aict.container.AictAssistantService',a('label'):'AICT 语音助手',a('exported'):'true',a('permission'):'android.permission.BIND_VOICE_INTERACTION'})
+intent=ET.SubElement(voice,'intent-filter')
+ET.SubElement(intent,'action',{a('name'):'android.service.voice.VoiceInteractionService'})
+ET.SubElement(voice,'meta-data',{a('name'):'android.voice_interaction',a('resource'):'@xml/aict_voice_assistant'})
+ET.SubElement(app,'service',{a('name'):'dev.aict.container.AictAssistantSessionService',a('exported'):'true',a('permission'):'android.permission.BIND_VOICE_INTERACTION'})
+ET.SubElement(app,'service',{a('name'):'dev.aict.container.AictAssistantRecognitionService',a('exported'):'false'})
+meta=ET.Element('voice-interaction-service',{
+    a('sessionService'):'dev.aict.container.AictAssistantSessionService',
+    a('recognitionService'):'dev.aict.container.AictAssistantRecognitionService',
+    a('supportsAssist'):'true',
+})
+p=TREE / 'res/xml/aict_voice_assistant.xml'
+p.parent.mkdir(parents=True,exist_ok=True)
+ET.ElementTree(meta).write(p,encoding='utf-8',xml_declaration=True)
+
 manifest.write(TREE / 'AndroidManifest.xml', encoding='utf-8', xml_declaration=True)
 
 # Apktool preserves these framework resource references but aapt2 requires the

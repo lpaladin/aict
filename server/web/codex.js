@@ -513,6 +513,7 @@
     thread = r.thread.id; turn = null; renderExecutionMode();
     AICTUsage.select(targetDevice, thread, rpc);
     resetMessages(); welcome(); threadOptions(); status('新对话 · 同一个设备工作空间');
+    return thread;
   }
   function requestActions(req) {
     const requestDevice = targetDevice, requestSocket = socket;
@@ -694,6 +695,7 @@
       const b = document.createElement('button'); b.textContent = '提交 JSON'; b.onclick = () => { try { respond(JSON.parse(input.value)); } catch (e) { fail(e); } }; box.append(b);
     }
   }
+  let voiceListener;
   function event(msg) {
     AICTAutoContinue.event(msg);
     AICTUsage.event(msg);
@@ -702,6 +704,9 @@
     if (msg.method === 'thread/name/updated') { mergeThreadMetadata({id:meta.threadId,name:meta.threadName ?? meta.name}); threadOptions(); updateRequestSession(); }
     if (msg.method === 'aict/autoApproveTurns') { autoApproveTurns = new Map(meta.turns); renderExecutionMode(); return; }
     updateActiveTurn(msg);
+    if (msg.id === undefined && ['item/started', 'item/agentMessage/delta', 'item/completed', 'turn/completed', 'aict/disconnected'].includes(msg.method)) {
+      voiceListener?.(msg);
+    }
     if (['turn/started','turn/completed'].includes(msg.method)) { const entry = session?.threads.find(t=>t.id===meta.threadId); if (entry) { entry.updatedAt = Math.floor(Date.now()/1000); threadOptions(); } }
     const p = msg.params || {};
     if (['aict/requestResolved', 'serverRequest/resolved'].includes(msg.method)) { requestQueue = requestQueue.filter(r => r.id !== p.requestId); showRequest(); return; }
@@ -830,7 +835,13 @@
             if (connection !== socket) return;
             if (threadSelection === selection) {
               if (overlaySelection) await openOverlayThread();
-              else if (session.threads.length) await openThread(thread && session.threads.some(t => t.id === thread) ? thread : sortedThreads()[0].id);
+              else if (session.threads.length) {
+                const threads = sortedThreads();
+                const selected = threads.find(entry => entry.id === thread)
+                  || threads.find(entry => session.active?.[entry.id])
+                  || threads[0];
+                await openThread(selected.id);
+              }
               else await newThread();
             }
           } catch (e) { if (connection === socket && threadSelection <= selection + 1) fail(e); }
@@ -844,7 +855,7 @@
           } catch (_) { /* The default model remains available. */ }
         } else if (msg.event) event(msg.event);
       };
-      socket.onclose = () => { if (connection !== socket) return; turn = null; activityKnown = false; requestQueue = []; showRequest(); if ($('session-dialog').open) renderThreadPicker(); AICTUsage.disconnect(); for (const p of pending.values()) { clearTimeout(p.timer); p.reject(Error('连接断开')); } pending.clear(); AICTProgress.finish('连接已断开'); scheduleReconnect(); };
+      socket.onclose = () => { if (connection !== socket) return; turn = null; activityKnown = false; requestQueue = []; voiceListener?.({method: 'aict/disconnected'}); showRequest(); if ($('session-dialog').open) renderThreadPicker(); AICTUsage.disconnect(); for (const p of pending.values()) { clearTimeout(p.timer); p.reject(Error('连接断开')); } pending.clear(); AICTProgress.finish('连接已断开'); scheduleReconnect(); };
       socket.onerror = () => { if (connection === socket) status('连接暂时不可用，正在恢复…', 'connecting'); };
     } catch (e) { fail(e); scheduleReconnect(); } finally { connecting = false; }
   }
@@ -952,5 +963,43 @@
     snapshot:()=>({device:targetDevice,thread,connected:!!session && socket?.readyState===WebSocket.OPEN,active:submitting || !!session?.active?.[thread]}),
     resume:async id=>{ if(!session || id!==thread || session.active[id]) throw Error('会话状态已变化'); await startTurn(id, [{type:'text',text:'账号用量已恢复，请继续上次因用量不足中断的任务，从已完成的位置接着进行。'}], $('model').value || undefined, $('effort').value || undefined); }
   });
+  let assistantLaunch;
+  window.aictVoiceChat = {
+    openAssistantSession: id => {
+      if (assistantLaunch?.id === id) {
+        return assistantLaunch.status === 'ready' && assistantLaunch.thread !== thread
+          ? 'failed' : assistantLaunch.status;
+      }
+      if (!localDevice || submitting || connecting || creatingThread || !activityKnown
+          || socket?.readyState !== WebSocket.OPEN) return 'pending';
+      if (targetDevice !== localDevice) {
+        $('target-device').value = localDevice;
+        $('target-device').onchange();
+        return 'pending';
+      }
+      if (assistantLaunch?.status === 'pending') return 'pending';
+      const launch = assistantLaunch = {id, status: 'pending'};
+      newThread().then(id => {
+        launch.thread = id;
+        launch.status = id ? 'ready' : 'failed';
+      }).catch(error => {
+        launch.status = 'failed';
+        fail(error);
+      });
+      return 'pending';
+    },
+    current: () => activityKnown && socket?.readyState === WebSocket.OPEN && localDevice === targetDevice ? thread : null,
+    subscribe: listener => { voiceListener = listener; },
+    unsubscribe: listener => { if (voiceListener === listener) voiceListener = null; },
+    send: async (id, text) => {
+      if (id !== window.aictVoiceChat.current() || submitting || session.active?.[id]) {
+        throw Error('当前对话正在处理另一条消息，请稍后再通话');
+      }
+      const result = await startTurn(id, [{type: 'text', text: '以下是用户说的话，由语音自动转写，可能有识别错误。\n' + text}], $('model').value || undefined, $('effort').value || undefined);
+      if (!result.turn?.id) throw Error('模型未能开启语音对话');
+      return result.turn.id;
+    },
+    interrupt: (id, turnId) => rpc('turn/interrupt', {threadId: id, turnId})
+  };
   connect();
 })();

@@ -22,6 +22,7 @@ public final class DownloadEngine {
         if(ACTIVE.putIfAbsent(id,cancel)!=null){reply.send(NativeRuntime.error(id,new IllegalArgumentException("Duplicate download id")));return;}
         new Thread(()->{
             UpdateDownloadNotification notification = null;
+            File newPublicFile = null;
             try {
                 if(!ConnectionService.connected || ConnectionService.proxyPort==0) throw new IOException("SSH offline");
                 String path=FileAccess.location(context,params);
@@ -29,6 +30,8 @@ public final class DownloadEngine {
                 Map<String,String> headers=new HashMap<>();
                 JSONObject h=params.optJSONObject("headers");if(h!=null) for(Iterator<String> i=h.keys();i.hasNext();){String k=i.next();headers.put(k,h.getString(k));}
                 File file=new File(path);
+                if (params.optBoolean("publicDownload") && !params.has("path")
+                        && FileAccess.isPublicDownload(file)) newPublicFile = file;
                 String source = params.getString("url");
                 notification = UpdateDownloadNotification.open(context, id, source);
                 final UpdateDownloadNotification progressNotice = notification;
@@ -41,8 +44,16 @@ public final class DownloadEngine {
                         try{reply.send(new JSONObject().put("type","event").put("id",id).put("taskId",id).put("event","download.progress").put("data",new JSONObject().put("bytes",bytes).put("total",total).put("path",path)));}catch(Exception ignored){}
                     }
                 });
+                newPublicFile = null;
+                FileAccess.scanDownload(context, file);
                 reply.send(NativeRuntime.ok(id,new JSONObject().put("path",path).put("bytes",file.length())));
-            }catch(Throwable e){reply.send(NativeRuntime.error(id,e));}
+            }catch(Throwable e){
+                if (newPublicFile != null) {
+                    newPublicFile.delete();
+                    new File(newPublicFile.getPath() + ".http-resume").delete();
+                }
+                reply.send(NativeRuntime.error(id,e));
+            }
             finally{
                 if (notification != null) notification.close();
                 ACTIVE.remove(id);

@@ -23,10 +23,14 @@ if (!(Test-Path .build/template/AndroidManifest.xml)) {
 $prepareArgs = @('tools/prepare_apk.py')
 if ($ConnectionConfig) { $prepareArgs += @('--connection', $ConnectionConfig) }
 Run $Python $prepareArgs
+if (!(Test-Path .tools/jsch-sources.jar)) {
+    Run 'curl.exe' @('-f','-L','--retry','2','https://repo.maven.apache.org/maven2/com/github/mwiede/jsch/0.2.26/jsch-0.2.26-sources.jar','-o','.tools/jsch-sources.jar')
+}
+Run $Python @('tools/tune_jsch.py','--javac',"$Jdk/bin/javac.exe",'--jar','.tools/jsch.jar','--sources','.tools/jsch-sources.jar','--output','.build/jsch-tuned.jar')
 $sources = @(Get-ChildItem client/src -Recurse -Filter '*.java' | ForEach-Object FullName)
 Run "$Jdk/bin/javac.exe" (@('-encoding','UTF-8','-source','8','-target','8','-cp',"$android;$PWD/.tools/jsch.jar",'-d',"$PWD/.build/classes") + $sources)
 Run "$Jdk/bin/jar.exe" @('cf','.build/client.jar','-C','.build/classes','.')
-Run $RuntimeJava @('-cp',"$BuildTools/lib/d8.jar",'com.android.tools.r8.D8','--min-api','26','--lib',$android,'--output','.build/dex','.build/client.jar','.tools/jsch.jar')
+Run $RuntimeJava @('-cp',"$BuildTools/lib/d8.jar",'com.android.tools.r8.D8','--min-api','26','--lib',$android,'--output','.build/dex','.build/client.jar','.build/jsch-tuned.jar')
 # Upstream has classes.dex through classes8.dex; append all source-built DEX files.
 $next = 9
 foreach ($dex in Get-ChildItem .build/dex -Filter '*.dex' | Sort-Object Name) {
