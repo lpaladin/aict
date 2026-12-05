@@ -28,6 +28,7 @@ public final class MainActivity extends Activity {
     private TextView status;
     private WebView web;
     private WebView home;
+    private WebView downloadsPage;
     private VoiceTelecom voiceTelecom;
     private FrameLayout pages;
     private LinearLayout tabs;
@@ -266,51 +267,21 @@ public final class MainActivity extends Activity {
         return w;
     }
 
-    private void showDownloads() {
-        ArrayList<File> files = new ArrayList<>();
-        addDownloads(files, FileAccess.publicDownloads());
-        addDownloads(files, getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS));
-        AlertDialog.Builder dialog = new AlertDialog.Builder(this)
-            .setTitle("下载文件")
-            .setNegativeButton("关闭", null);
-        if (files.isEmpty()) {
-            dialog.setMessage("暂无可打开的下载文件");
+    private void openDownloadsPage() {
+        JSONObject config = ConnectionService.config;
+        if (config == null || appliedProxy == 0) {
+            Toast.makeText(this, "请等待 AICT 连接后再打开下载文件", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String url = URI.create(config.optString("entryUrl"))
+            .resolve("/assets/download-manager/index.html").toString();
+        if (downloadsPage == null) {
+            downloadsPage = createWebView();
+            addTab(downloadsPage);
         } else {
-            files.sort(Comparator.comparingLong(File::lastModified).reversed()
-                .thenComparing(File::getName));
-            String[] names = files.stream().map(File::getName).toArray(String[]::new);
-            dialog.setItems(names, (list, index) -> openDownload(files.get(index)));
+            select(downloadsPage);
         }
-        dialog.show();
-    }
-
-    private void addDownloads(List<File> files, File directory) {
-        File[] entries = directory == null ? null : directory.listFiles(file ->
-            file.isFile() && !file.getName().endsWith(".http-resume")
-                && !new File(file.getPath() + ".http-resume").exists());
-        if (entries != null) Collections.addAll(files, entries);
-    }
-
-    private void openDownload(File file) {
-        try {
-            // Only share a direct child of the download directory, even if it is a symlink.
-            File target = file.getCanonicalFile();
-            if (!file.getParentFile().getCanonicalFile().equals(target.getParentFile()) || !target.isFile()
-                    || new File(file.getPath() + ".http-resume").exists()) {
-                throw new IOException("Download unavailable");
-            }
-            Uri uri = (Uri) Class.forName("androidx.core.content.FileProvider")
-                .getMethod("getUriForFile", Context.class, String.class, File.class)
-                .invoke(null, this, getPackageName() + ".fileprovider", target);
-            String mime = getContentResolver().getType(uri);
-            startActivity(new Intent(Intent.ACTION_VIEW)
-                .setDataAndType(uri, mime == null ? "application/octet-stream" : mime)
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
-        } catch (ActivityNotFoundException e) {
-            Toast.makeText(this, "手机上没有可打开此文件的应用", Toast.LENGTH_LONG).show();
-        } catch (ReflectiveOperationException | IOException | RuntimeException e) {
-            Toast.makeText(this, "无法打开此下载文件", Toast.LENGTH_LONG).show();
-        }
+        if (!url.equals(downloadsPage.getUrl())) downloadsPage.loadUrl(url);
     }
 
     private void applyProxy() {
@@ -373,6 +344,7 @@ public final class MainActivity extends Activity {
     }
     private void closePopup(WebView window) {
         if (window == home || !windows.contains(window)) return;
+        if (window == downloadsPage) downloadsPage = null;
         int index=windows.indexOf(window); windows.remove(window); pages.removeView(window);
         loading.remove(window); TabItem item=tabItems.remove(window); if(item!=null)tabs.removeView(item.container);
         window.removeJavascriptInterface("AICTNative"); window.destroy();
@@ -602,7 +574,7 @@ public final class MainActivity extends Activity {
             startActivity(new Intent(this, PermissionsActivity.class));
             return true;
         });
-        menu.getMenu().add("下载文件").setOnMenuItemClickListener(item -> { showDownloads(); return true; });
+        menu.getMenu().add("下载文件").setOnMenuItemClickListener(item -> { openDownloadsPage(); return true; });
         menu.getMenu().add("AICT 语音通话").setOnMenuItemClickListener(item -> { toggleVoiceCall(); return true; });
         menu.show();
     }

@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>下载文件管理</title>
+<style>
+:root{color-scheme:light dark;--bg:#f2f5f6;--card:#fff;--ink:#16272d;--muted:#53676e;--line:#d6e0e2;--accent:#075e60;--active:#d8eeee;--danger:#a22330}
+@media(prefers-color-scheme:dark){:root{--bg:#10181b;--card:#182428;--ink:#e5f2f3;--muted:#a5babc;--line:#36484c;--accent:#8ae0dc;--active:#233f42;--danger:#ffacb4}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif}
+main{max-width:720px;margin:auto;padding:max(22px,env(safe-area-inset-top)) 16px max(24px,env(safe-area-inset-bottom))}
+header,.toolbar,.row,.dialog-actions{display:flex;align-items:center;gap:8px}
+header{justify-content:space-between;margin-bottom:18px}
+h1{font-size:25px;margin:0}
+button,input,select{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:10px;min-height:44px}
+button,select{padding:8px 12px}
+button{cursor:pointer}
+button:disabled{opacity:.55;cursor:default}
+button[aria-pressed=true],.primary{background:var(--active);color:var(--accent);border-color:var(--accent);font-weight:650}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+input{padding:8px 12px;width:100%;min-width:0}
+.toolbar{margin-top:10px}
+#location{color:var(--muted);overflow-wrap:anywhere;margin:12px 0 5px}
+#message{color:var(--muted);margin:6px 0}
+#message.error,#dialog-error{color:var(--danger)}
+ul{list-style:none;margin:10px 0 0;padding:0;background:var(--card);border-radius:12px}
+.row{padding:5px 7px;min-width:0}
+.row+.row{border-top:1px solid var(--line)}
+.file{flex:1;min-width:0;text-align:left;border:0;overflow-wrap:anywhere;background:transparent}
+.name{display:block;font-weight:600}
+.meta{display:block;color:var(--muted);font-size:12px}
+.more{width:48px;flex:none;padding:0;font-size:22px}
+dialog{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:15px;padding:18px;width:min(420px,calc(100% - 28px))}
+dialog::backdrop{background:#0008}
+dialog h2{margin:0 0 8px;font-size:19px}
+dialog p{overflow-wrap:anywhere}
+.dialog-actions{justify-content:flex-end;flex-wrap:wrap;margin-top:12px}
+.danger{color:var(--danger)}
+[hidden]{display:none!important}
+</style>
+<script defer src="/phone.js"></script>
+<script defer src="manager.js"></script>
+</head>
+<body>
+<main>
+  <header><h1>下载文件管理</h1><button id="refresh" type="button">刷新</button></header>
+  <nav class="toolbar" aria-label="下载位置">
+    <button type="button" data-root="system" aria-pressed="true">系统下载</button>
+    <button type="button" data-root="aict" aria-pressed="false">AICT 下载</button>
+  </nav>
+  <div class="toolbar">
+    <input id="search" type="search" placeholder="搜索当前目录" aria-label="搜索当前目录">
+    <select id="sort" aria-label="排序"><option value="recent">最新优先</option><option value="name">按名称</option><option value="size">按大小</option></select>
+  </div>
+  <div class="toolbar"><button type="button" id="back" hidden>上一级</button><p id="location"></p></div>
+  <p id="message" role="status" aria-live="polite">正在读取下载文件…</p>
+  <ul id="files" aria-label="文件列表"></ul>
+</main>
+<dialog id="actions" aria-labelledby="dialog-title">
+  <form id="action-form">
+    <h2 id="dialog-title">文件操作</h2>
+    <p id="selected-name"></p>
+    <label id="rename-field" hidden>新名称<input id="rename-input" maxlength="255" autocomplete="off"></label>
+    <p id="delete-note" hidden>删除后无法从此页面恢复。</p>
+    <p id="dialog-error" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button type="button" id="cancel">取消</button>
+      <button type="button" id="rename">重命名</button>
+      <button type="button" id="delete" class="danger">删除</button>
+      <button type="submit" id="confirm" class="primary" hidden>确认</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>
