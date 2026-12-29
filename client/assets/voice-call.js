@@ -44,7 +44,7 @@
 
   let microphone, context, socket, source, timer, speechTimer, job, spoken = '', utterance = '';
   let muted = false, speaking = false, workTimer;
-  let cueUntil = 0;
+  let cueUntil = 0, cueLevel = 0.27;
   let active = true, ready = false, serial = 0, replyId, starting = false, interrupted = false;
   const early = [], queue = [], streamed = new Set();
   const playback = new Set();
@@ -53,15 +53,30 @@
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/https?:\/\/\S+/g, '')
     .replace(/[*#`_]/g, '').trim();
-  function cue(pitches, level = 0.028, earliest = 0) {
-    if (context?.state !== 'running') return earliest;
-    let t = Math.max(context.currentTime, cueUntil, earliest);
+  function matchCueLevel(buffer) {
+    const samples = buffer.getChannelData(0);
+    const frameSize = Math.round(buffer.sampleRate * 0.02);
+    let power = 0, count = 0;
+    for (let offset = 0; offset + frameSize <= samples.length; offset += frameSize) {
+      let energy = 0;
+      for (let i = offset; i < offset + frameSize; i++) energy += samples[i] ** 2;
+      if (energy / frameSize < 0.0004) continue;
+      power += energy;
+      count += frameSize;
+    }
+    if (count) cueLevel = Math.max(0.12, Math.min(0.55, 1.7 * Math.sqrt(power / count)));
+  }
+
+  function cue(pitches) {
+    if (context?.state !== 'running') return;
+    let t = Math.max(context.currentTime, cueUntil);
     for (const pitch of pitches) {
       const oscillator = context.createOscillator();
       const gain = context.createGain();
       oscillator.frequency.value = pitch;
       gain.gain.setValueAtTime(0.0001, t);
-      gain.gain.exponentialRampToValueAtTime(level, t + 0.012);
+      gain.gain.exponentialRampToValueAtTime(cueLevel, t + 0.008);
+      gain.gain.setValueAtTime(cueLevel, t + 0.050);
       gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.068);
       oscillator.connect(gain).connect(context.destination);
       oscillator.onended = () => { oscillator.disconnect(); gain.disconnect(); };
@@ -75,16 +90,16 @@
 
   function workingSound() {
     if (!active || !(starting || replyId) || playback.size || (approval && !approval.hidden)) return;
-    cue([440], 0.006);
+    cue([440]);
   }
 
   function settleVoice() {
     if (!active || !ready || starting || replyId || job || queue.length || playback.size || utterance) return;
     if (speaking) {
       speaking = false;
-      cue([880, 659], 0.023);
+      cue([880, 659]);
     }
-    cue([523, 784], 0.023);
+    cue([523, 784]);
     status.textContent = '请说话';
   }
 
@@ -173,6 +188,7 @@
     if (job !== id) return;
     const buffer = await context.decodeAudioData(data.slice(4));
     if (!active || job !== id) return;
+    matchCueLevel(buffer);
     job = null;
     const audio = context.createBufferSource();
     audio.buffer = buffer;
@@ -189,7 +205,7 @@
     };
     if (!speaking) {
       speaking = true;
-      cue([659, 880], 0.026);
+      cue([659, 880]);
     }
     const start = Math.max(nextAudioTime, cueUntil, context.currentTime);
     audio.start(start);
@@ -200,7 +216,7 @@
   function interrupt() {
     if (interrupted || (!replyId && !starting && !job && !playback.size && !queue.length)) return;
     interrupted = true;
-    if (speaking) cue([880, 659], 0.023);
+    if (speaking) cue([880, 659]);
     speaking = false;
     clearSpeech();
     if (replyId) chat.interrupt(thread, replyId).catch(() => {});
@@ -210,7 +226,7 @@
     const text = utterance;
     utterance = '';
     starting = true;
-    cue([784, 523], 0.023);
+    cue([784, 523]);
     interrupted = false;
     streamed.clear();
     status.textContent = 'AICT 正在回答…';
