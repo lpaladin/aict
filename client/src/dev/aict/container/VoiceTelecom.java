@@ -35,6 +35,36 @@ final class VoiceTelecom implements CallControlCallback, CallEventCallback {
     private CallEndpoint previousNonSpeaker;
     private List<CallEndpoint> endpoints = java.util.Collections.emptyList();
     private boolean switchingSpeaker;
+    private boolean routeDecided;
+    private static final String SPEAKER_KEY = "speaker_enabled";
+
+    private android.content.SharedPreferences routePreferences() {
+        return activity.getSharedPreferences("aict_voice", android.content.Context.MODE_PRIVATE);
+    }
+
+    // Telecom delivers activation, current route and available routes independently.
+    private void restoreSpeaker() {
+        if (closed || routeDecided || !started || control == null || currentEndpoint == null || endpoints.isEmpty()) return;
+        int current = currentEndpoint.getEndpointType();
+        if (current != CallEndpoint.TYPE_EARPIECE && current != CallEndpoint.TYPE_SPEAKER) {
+            routeDecided = true;
+            return;
+        }
+        for (CallEndpoint endpoint : endpoints) {
+            int type = endpoint.getEndpointType();
+            if (type != CallEndpoint.TYPE_SPEAKER && type != CallEndpoint.TYPE_EARPIECE) {
+                routeDecided = true;
+                return;
+            }
+        }
+        boolean desired = routePreferences().getBoolean(SPEAKER_KEY, speakerOn());
+        if (desired == speakerOn()) {
+            routeDecided = true;
+            return;
+        }
+        CallEndpoint target = findEndpoint(desired ? CallEndpoint.TYPE_SPEAKER : CallEndpoint.TYPE_EARPIECE);
+        if (target != null) changeSpeaker(target, false);
+    }
     private boolean closed;
     private boolean started;
     private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -91,6 +121,7 @@ final class VoiceTelecom implements CallControlCallback, CallEventCallback {
                         if (closed) return;
                         started = true;
                         main.removeCallbacks(timeout);
+                        restoreSpeaker();
                         activity.startVoiceMedia(VoiceTelecom.this);
                     });
                 }
@@ -198,12 +229,21 @@ final class VoiceTelecom implements CallControlCallback, CallEventCallback {
             publishSpeakerState();
             return;
         }
+        changeSpeaker(target, true);
+    }
+
+    private void changeSpeaker(CallEndpoint target, boolean remember) {
+        routeDecided = true;
         switchingSpeaker = true;
         try {
             control.requestCallEndpointChange(target, activity.getMainExecutor(),
                 new OutcomeReceiver<Void, CallException>() {
                     @Override public void onResult(Void ignored) {
-                        main.post(() -> finishSpeakerSwitch(""));
+                        main.post(() -> {
+                            if (remember) routePreferences().edit().putBoolean(SPEAKER_KEY,
+                                target.getEndpointType() == CallEndpoint.TYPE_SPEAKER).apply();
+                            finishSpeakerSwitch("");
+                        });
                     }
                     @Override public void onError(CallException error) {
                         main.post(() -> finishSpeakerSwitch("音频路线切换失败"));
@@ -223,6 +263,7 @@ final class VoiceTelecom implements CallControlCallback, CallEventCallback {
         main.post(() -> {
             currentEndpoint = endpoint;
             if (!speakerOn()) previousNonSpeaker = endpoint;
+            restoreSpeaker();
             publishSpeakerState();
         });
     }
@@ -230,6 +271,7 @@ final class VoiceTelecom implements CallControlCallback, CallEventCallback {
     @Override public void onAvailableCallEndpointsChanged(List<CallEndpoint> available) {
         main.post(() -> {
             endpoints = new java.util.ArrayList<>(available);
+            restoreSpeaker();
             publishSpeakerState();
         });
     }

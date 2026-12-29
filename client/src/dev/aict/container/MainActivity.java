@@ -173,6 +173,14 @@ public final class MainActivity extends Activity {
             @Override public void onPageStarted(WebView view,String url,Bitmap icon) { loading.add(view); updateNavigation(); }
             @Override public void doUpdateVisitedHistory(WebView view, String url, boolean reload) { updateTabs(); }
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                if ("aict://voice/start".equals(request.getUrl().toString())) {
+                    JSONObject cfg = ConnectionService.config;
+                    if (request.isForMainFrame() && request.hasGesture() && view == home && web == home
+                            && cfg != null && isCodexPage(view.getUrl(), cfg.optString("entryUrl"))) {
+                        if (voiceTelecom == null) toggleVoiceCall();
+                    }
+                    return true;
+                }
                 String scheme = request.getUrl().getScheme();
                 if ("http".equals(scheme) || "https".equals(scheme)) return false;
                 try { startActivity(new Intent(Intent.ACTION_VIEW, request.getUrl())); }

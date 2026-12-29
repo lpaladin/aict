@@ -7,7 +7,7 @@
 
   function send(run, done = false, step = '') {
     if (!run.path) return Promise.resolve();
-    const text = JSON.stringify({owner: run.owner, updated: Date.now(), done, step, entries: done ? [] : rows});
+    const text = JSON.stringify({owner: run.owner, largeText: !!window.document?.documentElement.classList.contains('large-text'), updated: Date.now(), done, step, entries: done ? [] : rows});
     run.chain = run.chain.then(async () => {
       for (let attempt = 0; ; attempt++) {
         try { return await phone.call('file.write', {path: run.path, text}); }
@@ -46,7 +46,7 @@
       run.path = caps.paths.files + '/codex-progress-' + run.owner + '.json';
       await send(run);
       if (current !== run) return;
-      sourcePromise ||= fetch('/assets/progress-overlay.js?v=20261125-user-input', {cache: 'no-store'})
+      sourcePromise ||= fetch('/assets/progress-overlay.js?v=20261229-reading', {cache: 'no-store'})
         .then(r => { if (!r.ok) throw Error('无法加载悬浮窗脚本'); return r.text(); })
         .catch(error => { sourcePromise = null; throw error; });
       const source = await sourcePromise;
@@ -91,6 +91,9 @@
     });
   }
 
+  window.document?.addEventListener('change', event => {
+    if (event.target.id === 'large-text' && current) send(current);
+  });
   window.AICTProgress = {
     executionMode(enabled) {
       fullAccessEnabled = enabled;

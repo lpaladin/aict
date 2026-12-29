@@ -34,10 +34,10 @@ function screenArea() {
 function placeOverlay(x, y) {
     if (!windowView) return;
     var area = screenArea(), card = windowView.card;
-    var targetWidth = Math.min(dp(304), area.right - area.left);
+    var targetWidth = Math.min(dp(largeText ? 360 : 304), area.right - area.left);
     if (Math.abs(card.getWidth() - targetWidth) > 1) windowView.setSize(targetWidth, -2);
     var scrollParams = windowView.scroller.getLayoutParams();
-    var scrollHeight = Math.max(dp(44), Math.min(dp(280), Math.floor((area.bottom - area.top) * 0.38), area.bottom - area.top - dp(244)));
+    var scrollHeight = Math.max(dp(44), Math.min(dp(280), Math.floor((area.bottom - area.top) * 0.38), area.bottom - area.top - dp(largeText ? 310 : 244)));
     if (scrollParams.height !== scrollHeight) { scrollParams.height = scrollHeight; windowView.scroller.setLayoutParams(scrollParams); }
     var width = targetWidth, height = card.getHeight();
     if (!height) return;
@@ -157,17 +157,53 @@ function closeOverlay() {
     toast('刷新恢复悬浮窗');
     notifyAvailable();
 }
+var largeText = null, readingViews = [];
+function applyReadingSize(view, normal, kind) {
+    view.setTextSize(largeText ? (kind === 'button' ? 18 : 20) : normal);
+    if (kind === 'button') {
+        var height = dp(largeText ? 56 : 44);
+        view.setMinimumHeight(height);
+        view.setMinHeight(height);
+        var params = view.getLayoutParams();
+        params.topMargin = dp(largeText ? 10 : 6);
+        view.setLayoutParams(params);
+        var padding = dp(largeText ? 10 : 6);
+        view.setPadding(dp(12), padding, dp(12), padding);
+    }
+}
+function trackReadingView(view, normal, kind) {
+    readingViews.push({view: view, normal: normal, kind: kind});
+    applyReadingSize(view, normal, kind);
+}
+function syncReadingSize(enabled) {
+    if (largeText === enabled) return;
+    largeText = enabled;
+    windowView.dragTitle.setTextSize(enabled ? 18 : 13);
+    windowView.step.setTextSize(enabled ? 20 : 13);
+    windowView.hint.setTextSize(enabled ? 16 : 11);
+    windowView.elapsed.setTextSize(enabled ? 16 : 11);
+    [windowView.sessionName, windowView.adjacentName].forEach(function (view) {
+        view.setTextSize(enabled ? 20 : 15);
+        view.setHeight(dp(enabled ? 62 : 44));
+        var params = view.getLayoutParams();
+        params.height = dp(enabled ? 62 : 44);
+        view.setLayoutParams(params);
+    });
+    // Resize existing controls without discarding answers or pending submissions.
+    readingViews.forEach(function (item) {
+        applyReadingSize(item.view, item.normal, item.kind);
+    });
+}
 function textView(text, size, color) {
-    var view = new android.widget.TextView(context); view.setText(String(text)); view.setTextSize(size || 13);
+    var view = new android.widget.TextView(context); view.setText(String(text)); trackReadingView(view, size || 13, "text");
     view.setTextColor(android.graphics.Color.parseColor(color || '#ffffff')); view.setPadding(0, dp(5), 0, dp(5));
     return view;
 }
 function button(label, listener) {
-    var view = new android.widget.Button(context); view.setText(String(label)); view.setTextSize(13);
-    view.setMinHeight(dp(44));
+    var view = new android.widget.Button(context); view.setText(String(label));
     var params = new android.widget.LinearLayout.LayoutParams(-1, -2);
-    params.topMargin = dp(6); view.setLayoutParams(params);
-    view.setPadding(dp(12), dp(6), dp(12), dp(6)); view.setMinimumHeight(dp(44)); view.setAllCaps(false);
+    view.setLayoutParams(params);
+    trackReadingView(view, 13, "button"); view.setAllCaps(false);
     view.setOnClickListener(new android.view.View.OnClickListener({onClick: listener})); controls.push(view);
     return view;
 }
@@ -182,7 +218,7 @@ function respond(request, result) {
     emit('response', {threadId: last.id, requestId: request.id, result: result});
 }
 function renderRequest(request, revision) {
-    var box = windowView.requestBox; box.removeAllViews(); controls = []; submitting = false;
+    var box = windowView.requestBox; box.removeAllViews(); readingViews = []; controls = []; submitting = false;
     windowView.scroller.setVisibility(request ? android.view.View.VISIBLE : android.view.View.GONE);
     windowView.hint.setVisibility(request ? android.view.View.VISIBLE : android.view.View.GONE);
     if (!request) { try { windowView.disableFocus(); } catch (_) {} return; }
@@ -219,7 +255,7 @@ function renderRequest(request, revision) {
             box.addView(textView(question.question, 13));
             var edit = new android.widget.EditText(context); edit.setTextColor(android.graphics.Color.WHITE);
             edit.setHintTextColor(android.graphics.Color.parseColor('#bcd5c5')); edit.setHint('输入回答');
-            edit.setTextSize(14); edit.setMinLines(2); edit.setMaxLines(4); edit.setMinimumHeight(dp(48));
+            trackReadingView(edit, 14, "edit"); edit.setMinLines(2); edit.setMaxLines(4); edit.setMinimumHeight(dp(48));
             edit.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE);
             if (question.isSecret) edit.setTransformationMethod(android.text.method.PasswordTransformationMethod.getInstance());
             edit.setOnTouchListener(new android.view.View.OnTouchListener({onTouch: function () { windowView.requestFocus(); return false; }}));
@@ -461,6 +497,7 @@ function renderOverlay() {
     var index = selectedIndex();
     if (available.length) { last = available[index]; selectedId = last.id; }
     if (!last || !windowView) return;
+    syncReadingSize(!!(snapshot && snapshot.largeText));
     if (titleGesture && (available.length < 2 || titleGesture.id !== selectedId)) {
         titleGesture = null;
         resetTitles();

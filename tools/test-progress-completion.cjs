@@ -19,7 +19,7 @@ function nativeTerminal(){
  const labels={};
  function label(name) {
    const animation={cancel(){},translationX(value){labels[name+'Offset']=value;return this;},setDuration(){return this;},start(){}};
-   return {setText:text=>labels[name]=text,setContentDescription:text=>labels[name+'Description']=text,
+   return {setTextSize:size=>labels[name+"Size"]=size,setHeight(){},getLayoutParams:()=>({}),setLayoutParams(){},setText:text=>labels[name]=text,setContentDescription:text=>labels[name+'Description']=text,
      setTranslationX:value=>labels[name+'Offset']=value,getTranslationX:()=>labels[name+'Offset'],animate:()=>animation,
      setEnabled:value=>labels[name+'Enabled']=value,setTextColor:value=>labels[name+'Color']=value,
      getVisibility:()=>labels[name+'Visibility'],setVisibility:value=>labels[name+'Visibility']=value};
@@ -28,8 +28,8 @@ function nativeTerminal(){
    Date:{now:()=>now},files:{exists:()=>true,read:()=>JSON.stringify(state),remove:()=>removed++},
    cancelNotice(){},renderRequest(){},setInterval:f=>(callback=f,1),clearInterval(){},exit:()=>exited++,ui:{run:f=>f()},
    dp:value=>value,android:{graphics:{Color:{parseColor:value=>value}},view:{View:{VISIBLE:0,INVISIBLE:4,GONE:8}}},
-   windowView:{adjacentName:label('preview'),titleSwipeArea:{getWidth:()=>200},previousHint:label('previous'),nextHint:label('next'),sessionName:label('name'),step:label('step'),elapsed:label('elapsed'),close:()=>closed++}};
- const body=source.slice(source.indexOf('var remote ='));
+   windowView:{dragTitle:label('drag'),hint:label('hint'),adjacentName:label('preview'),titleSwipeArea:{getWidth:()=>200},previousHint:label('previous'),nextHint:label('next'),sessionName:label('name'),step:label('step'),elapsed:label('elapsed'),close:()=>closed++}};
+ const body=source.slice(source.indexOf('var largeText ='),source.indexOf('function textView('))+source.slice(source.indexOf('var remote ='));
  vm.createContext(ctx);
  vm.runInContext(body,ctx);
  const polls=[];
@@ -43,7 +43,10 @@ function nativeTerminal(){
    getActionMasked:()=>action,getRawX:()=>x,getRawY:()=>y,getEventTime:()=>eventTime
  });};
  const swipe=(x,y)=>{touch(0,100,100);touch(1,x,y);};
- callback();assert.equal(labels.previousEnabled,true);assert.equal(labels.name,'A (1/2)');assert.equal(labels.nameDescription,'A (1/2)，左右滑动切换会话');
+ callback();assert.equal(labels.stepSize,13);
+ state.largeText=true;callback();assert.equal(labels.stepSize,20);
+ state.largeText=false;callback();assert.equal(labels.stepSize,13);
+ assert.equal(labels.previousEnabled,true);assert.equal(labels.name,'A (1/2)');assert.equal(labels.nameDescription,'A (1/2)，左右滑动切换会话');
  swipe(95,100);swipe(60,180);assert.equal(labels.name,'A (1/2)');
  // Once vertical intent wins, horizontal drift cannot navigate.
  touch(0,100,100);touch(2,90,130);touch(1,40,135);assert.equal(labels.name,'A (1/2)');
