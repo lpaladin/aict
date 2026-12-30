@@ -11,8 +11,16 @@
   const emptyTemplate = $('empty').cloneNode(true);
   let followLatest = true, scrollFrame = null, pendingUpdate = false, submitting = false;
   const nearBottom = () => stream.scrollHeight - stream.clientHeight - stream.scrollTop < 72;
+  // Android WebViews before Chromium 105 lack CSS :has().
+  function syncVoiceButton() {
+    const prompt = $('prompt');
+    const ready = !prompt.value && prompt.required && !$('send').disabled &&
+      document.body.dataset.state !== 'working';
+    $('composer').classList.toggle('voice-ready', ready);
+  }
+  syncVoiceButton();
   const status = (text, state = turn ? 'working' : 'ready') => {
-    $('status').textContent = text; $('status').title = text; document.body.dataset.state = state;
+    $('status').textContent = text; $('status').title = text; document.body.dataset.state = state; syncVoiceButton();
     $('composer-hint').textContent = state === 'working' ? '正在处理 · 可继续补充指令' : '';
   };
   function syncJump() {
@@ -894,7 +902,7 @@
       return;
     }
     submitting = true; $('target-device').disabled = true; scrollLatest(true);
-    $('send').disabled = true;
+    $('send').disabled = true; syncVoiceButton();
     try {
       const input = [], uploads = [...sharedAttachments];
       for (const file of sharedAttachments) {
@@ -916,7 +924,7 @@
       const entry = session.threads.find(t => t.id === thread); if (entry) { entry.updatedAt = Math.floor(Date.now()/1000); threadOptions(); }
       sharedAttachments.length = 0;
       $('prompt').value = ''; $('images').value = ''; $('photos').value = ''; $('prompt').required = true; resizePrompt(); renderAttachments();
-    } catch (e) { fail(e); } finally { submitting = false; $('target-device').disabled = false; openOverlayThread(); $('send').disabled = false; }
+    } catch (e) { fail(e); } finally { submitting = false; $('target-device').disabled = false; openOverlayThread(); $('send').disabled = false; syncVoiceButton(); }
   };
   $('stop').onclick = () => { AICTAutoContinue.cancel(thread); if (turn) rpc('turn/interrupt', {threadId: thread, turnId: turn}).catch(fail); };
   $('new').onclick = () => session && newThread().catch(fail);
@@ -930,7 +938,7 @@
   $('settings-open').onclick = () => $('settings').showModal();
   $('settings-close').onclick = () => $('settings').close();
   $('settings').addEventListener('click', e => { if (e.target === $('settings')) { const r = e.target.getBoundingClientRect(); if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) e.target.close(); } });
-  function resizePrompt() { $('prompt').style.height = 'auto'; $('prompt').style.height = Math.min($('prompt').scrollHeight, 146) + 'px'; if (followLatest) scrollLatest(); }
+  function resizePrompt() { syncVoiceButton(); $('prompt').style.height = 'auto'; $('prompt').style.height = Math.min($('prompt').scrollHeight, 146) + 'px'; if (followLatest) scrollLatest(); }
   function selectedFiles() { return [...$('images').files, ...$('photos').files]; }
   function renderAttachments() {
     const container = $('attachments');
@@ -953,7 +961,7 @@
       sharedAttachments.splice(sharedAttachments.indexOf(file), 1);
       renderAttachments();
     });
-    $('prompt').required = !hasAttachments();
+    $('prompt').required = !hasAttachments(); syncVoiceButton();
   }
   $('images').onchange = $('photos').onchange = renderAttachments;
   $('prompt').addEventListener('input', resizePrompt);
