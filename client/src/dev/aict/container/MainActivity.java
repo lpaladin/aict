@@ -30,6 +30,8 @@ public final class MainActivity extends Activity {
     private WebView home;
     private WebView downloadsPage;
     private VoiceTelecom voiceTelecom;
+    private LegacyVoiceAudio legacyAudio;
+    private int legacyGeneration;
     private FrameLayout pages;
     private LinearLayout tabs;
     private TextView title;
@@ -568,6 +570,11 @@ public final class MainActivity extends Activity {
     }
 
     private void toggleVoiceCall() {
+        if (legacyAudio != null) {
+            closeLegacyAudio();
+            home.evaluateJavascript("window.aictVoiceCall?.stop()", null);
+            return;
+        }
         if (voiceTelecom != null) { voiceTelecom.end(); return; }
         if (home == null) return;
         openCodex();
@@ -584,7 +591,14 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void closeLegacyAudio() {
+        legacyGeneration++;
+        if (legacyAudio != null) legacyAudio.close();
+        legacyAudio = null;
+    }
+
     void startVoiceMedia(VoiceTelecom caller) {
+        final int generation = caller == null ? ++legacyGeneration : 0;
         String url = home.getUrl();
         JSONObject config = ConnectionService.config;
         if (config == null || !isCodexPage(url, config.optString("entryUrl"))) {
@@ -602,7 +616,12 @@ public final class MainActivity extends Activity {
                 + ";return (" + asset("voice-call.js") + ");})()";
             home.evaluateJavascript(script, result -> {
                 if ("true".equals(result)) {
-                    if (caller != null && voiceTelecom == caller) {
+                    if (caller == null) {
+                        if (generation != legacyGeneration) return;
+                        legacyAudio = new LegacyVoiceAudio(this);
+                        updateLegacySpeaker(false);
+                        watchVoiceMedia(null);
+                    } else if (voiceTelecom == caller) {
                         caller.publishSpeakerState();
                         watchVoiceMedia(caller);
                     }
@@ -618,17 +637,24 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void updateLegacySpeaker(boolean toggle) {
+        String args = legacyAudio.poll(toggle);
+        if (args != null) home.evaluateJavascript("window.aictVoiceCall?.setSpeaker(" + args + ")", null);
+    }
+
     private void watchVoiceMedia(VoiceTelecom caller) {
+        final LegacyVoiceAudio route = legacyAudio;
         main.postDelayed(() -> {
-            if (voiceTelecom != caller) return;
+            if (voiceTelecom != caller || route != legacyAudio || home == null) return;
             home.evaluateJavascript(
                 "window.aictVoiceCall?.active ? (window.aictVoiceCall.takeSpeakerRequest() ? 2 : 1) : 0", result -> {
-                    if (voiceTelecom != caller) return;
+                    if (voiceTelecom != caller || route != legacyAudio || home == null) return;
                     if ("0".equals(result) || "null".equals(result)) {
-                        caller.end();
+                        if (caller == null) closeLegacyAudio(); else caller.end();
                         return;
                     }
-                    if ("2".equals(result)) caller.toggleSpeaker();
+                    if (caller == null) updateLegacySpeaker("2".equals(result));
+                    else if ("2".equals(result)) caller.toggleSpeaker();
                     watchVoiceMedia(caller);
                 });
         }, 350);
@@ -652,6 +678,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onStop() {
+        closeLegacyAudio();
         if (voiceTelecom != null) voiceTelecom.end();
         else if (home != null) home.evaluateJavascript("window.aictVoiceCall?.stop()", null);
         super.onStop();
