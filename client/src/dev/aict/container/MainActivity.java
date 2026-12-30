@@ -42,7 +42,7 @@ public final class MainActivity extends Activity {
     private ProgressBar progressBar;
     private boolean dark;
     private int surface, ink, muted, accent, selected, divider;
-    private final HashMap<WebView, TabItem> tabItems = new HashMap<>();
+    private final HashMap<Tab, TabItem> tabItems = new HashMap<>();
     private final HashSet<WebView> loading = new HashSet<>();
     // Accessed only on the Android main thread by the two activities.
     private static final ArrayDeque<String> sharedDrafts = new ArrayDeque<>();
@@ -58,7 +58,118 @@ public final class MainActivity extends Activity {
     private PermissionRequest webPermission;
     private GeolocationPermissions.Callback locationCallback;
     private String locationOrigin;
-    private final ArrayList<WebView> windows = new ArrayList<>();
+    private final class Tab {
+        final String id = UUID.randomUUID().toString();
+        WebView view;
+        String url, title, lease;
+        int x, y;
+        long idle, expires;
+        boolean pinned, probing, restoring;
+        Tab(WebView v) { view = v; }
+        boolean leased() { return lease != null && expires > SystemClock.elapsedRealtime(); }
+        String address() { return view == null || restoring ? url : view.getUrl(); }
+        String label() {
+            String name = view == null || restoring ? title : view.getTitle();
+            return (view == null ? "休眠 · " : pinned ? "固定 · " : "") +
+                (name == null || name.trim().isEmpty() ? "新标签页" : name);
+        }
+        WebView wake() {
+            if (view != null) return view;
+            view = createWebView();
+            view.setVisibility(View.GONE);
+            pages.addView(view,new FrameLayout.LayoutParams(-1,-1));
+            restoring = true;
+            idle = SystemClock.elapsedRealtime();
+            loading.add(view);
+            view.loadUrl(url);
+            updateTabs();
+            return view;
+        }
+        boolean eligible() {
+            return view != null && view != home && view != web && view != downloadsPage &&
+                !pinned && !leased() && !restoring && !loading.contains(view) &&
+                fileCallback == null && webPermission == null && locationCallback == null &&
+                origin(address()) != null;
+        }
+        void sleepIfSafe() {
+            if (!eligible() || probing) return;
+            probing = true;
+            WebView old = view;
+            String target = address();
+            long stamp = idle;
+            old.evaluateJavascript("(()=>{if(window.__aictEdited||document.querySelector('iframe,[contenteditable],input[type=file]')||navigator.mediaSession?.playbackState==='playing')return false;"+
+                "return ![...document.querySelectorAll('video,audio')].some(m=>!m.paused||m.srcObject)&&"+
+                "![...document.querySelectorAll('input,textarea,option')].some(e=>e.value!==e.defaultValue&&e.tagName!=='OPTION'||e.checked!==e.defaultChecked||e.selected!==e.defaultSelected)})()", value -> {
+                probing = false;
+                if (!"true".equals(value) || view != old || !windows.contains(this) ||
+                    stamp != idle || !eligible() || !Objects.equals(target,address())) return;
+                url = target; title = old.getTitle(); x = old.getScrollX(); y = old.getScrollY();
+                view = null;
+                dispose(old);
+                updateTabs();
+            });
+        }
+    }
+    private final ArrayList<Tab> windows = new ArrayList<>();
+    private Tab record(WebView v) {
+        if (v != null) for (Tab t : windows) if (t.view == v) return t;
+        return null;
+    }
+    private static String origin(String url) {
+        if (url == null) return null;
+        Uri u = Uri.parse(url);
+        if (!("https".equals(u.getScheme()) || "http".equals(u.getScheme())) || u.getHost()==null || u.getUserInfo()!=null) return null;
+        return u.getScheme()+"://"+u.getEncodedAuthority();
+    }
+    // Called only by the trusted Rhino host on the UI thread. Never exposed to page JS.
+    public String browserTabs() throws JSONException {
+        org.json.JSONArray out = new org.json.JSONArray();
+        for (Tab t : windows) out.put(new JSONObject().put("tabId",t.id).put("origin",origin(t.address()))
+            .put("sleeping",t.view==null).put("shown",t.view==web).put("pinned",t.pinned).put("leased",t.leased()));
+        return out.toString();
+    }
+    public WebView acquireBrowserTab(String site, String id, String token) {
+        Tab found = null;
+        for (Tab t : windows) if ((id.isEmpty() || id.equals(t.id)) && site.equals(origin(t.address()))) {
+            if (found != null) throw new IllegalStateException("Multiple tabs match. Specify tabId.");
+            found = t;
+        }
+        if (found == null) throw new IllegalStateException("No matching tab");
+        if (found.leased() && !token.equals(found.lease)) return null;
+        found.lease = token;
+        found.expires = SystemClock.elapsedRealtime()+25000;
+        found.idle = SystemClock.elapsedRealtime();
+        WebView v = found.wake();
+        return found.restoring || loading.contains(v) || !site.equals(origin(v.getUrl())) ? null : v;
+    }
+    public void releaseBrowserTab(String token) {
+        for (Tab t : windows) if (token.equals(t.lease)) {
+            t.lease = null; t.idle = SystemClock.elapsedRealtime();
+        }
+    }
+    private void reclaim(boolean forced) {
+        Runtime r = Runtime.getRuntime();
+        long percent = (r.totalMemory()-r.freeMemory())*100/r.maxMemory();
+        if (forced || percent >= 65) ScriptTasks.reduceCache(forced || percent >= 85 ? 0 : 1024*1024);
+        long now = SystemClock.elapsedRealtime();
+        for (Tab t : windows) if (forced || now-t.idle >= (percent>=85 ? 0 : percent>=75 ? 15000 : 120000)) t.sleepIfSafe();
+    }
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level != TRIM_MEMORY_UI_HIDDEN) reclaim(true);
+    }
+    private void memoryDialog() {
+        Runtime r = Runtime.getRuntime();
+        int asleep=0, busy=0;
+        for (Tab t : windows) { if (t.view==null) asleep++; if (t.leased()) busy++; }
+        new AlertDialog.Builder(this).setTitle("内存管理")
+            .setMessage("Java 堆  "+(r.totalMemory()-r.freeMemory())/1048576+" / "+r.maxMemory()/1048576+" MiB\n"+
+                "已加载  "+(windows.size()-asleep)+"    休眠  "+asleep+"    Agent 使用中  "+busy+"\n"+
+                "任务结果缓存  "+ScriptTasks.cacheBytes()/1024+" KiB")
+            .setPositiveButton("释放闲置内存",(d,i)->reclaim(true)).setNegativeButton("关闭",null).show();
+    }
+    private int memoryTicks;
+
     private final Runnable tick = new Runnable() {
         @Override public void run() {
             status.setText(ConnectionService.status);
@@ -66,12 +177,14 @@ public final class MainActivity extends Activity {
             if (ConnectionService.connected && appliedProxy != ConnectionService.proxyPort && !applyingProxy) applyProxy();
             deliverSharedDraft();
             deliverAssistantSession();
+            if (++memoryTicks % 10 == 0) reclaim(false);
             main.postDelayed(this, 1000);
         }
     };
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        RenderWatch.install(getApplication());
         NativeRuntime.activity = this;
         readPalette();
         root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
@@ -155,7 +268,7 @@ public final class MainActivity extends Activity {
         w.addJavascriptInterface(new Object() {
             @JavascriptInterface public void request(String json) {
                 NativeRuntime.dispatch(MainActivity.this, json, result -> main.post(() -> {
-                    if (!windows.contains(w)) return;
+                    if (record(w)==null) return;
                     String js = "window.postMessage({__aictResponse:" + result + "},'*');";
                     w.evaluateJavascript(js, null);
                 }));
@@ -188,7 +301,14 @@ public final class MainActivity extends Activity {
                 return true;
             }
             @Override public void onPageFinished(WebView view, String url) {
+                Tab t = record(view);
+                if (t == null) return;
                 loading.remove(view);
+                view.evaluateJavascript("document.addEventListener('input',()=>window.__aictEdited=true,{capture:true,once:true})",null);
+                if (t.restoring) {
+                    t.restoring = false;
+                    if (Objects.equals(t.url,view.getUrl())) view.scrollTo(t.x,t.y);
+                }
                 try { view.evaluateJavascript(asset("phone.js"), null); }
                 catch (Exception e) { status.setText(e.toString()); }
                 if (!contextAtDocumentStart) {
@@ -350,15 +470,21 @@ public final class MainActivity extends Activity {
             return out.toString("UTF-8");
         }
     }
-    private void closePopup(WebView window) {
-        if (window == home || !windows.contains(window)) return;
-        if (window == downloadsPage) downloadsPage = null;
-        int index=windows.indexOf(window); windows.remove(window); pages.removeView(window);
-        loading.remove(window); TabItem item=tabItems.remove(window); if(item!=null)tabs.removeView(item.container);
+    private void dispose(WebView window) {
+        pages.removeView(window); loading.remove(window);
         window.removeJavascriptInterface("AICTNative"); window.destroy();
-        if(web==window) select(windows.get(Math.max(0,index-1))); else updateTabs();
     }
-    private void addTab(WebView tab) { windows.add(tab); pages.addView(tab,new FrameLayout.LayoutParams(-1,-1)); select(tab); }
+    private void closePopup(WebView v) { closeTab(record(v)); }
+    private void closeTab(Tab t) {
+        if (t==null || t.view==home || !windows.contains(t)) return;
+        if (t.view==downloadsPage) downloadsPage=null;
+        int index=windows.indexOf(t); windows.remove(t);
+        TabItem item=tabItems.remove(t); if(item!=null)tabs.removeView(item.container);
+        boolean current = web==t.view;
+        if (t.view!=null) dispose(t.view);
+        if(current) select(windows.get(Math.max(0,index-1)).wake()); else updateTabs();
+    }
+    private void addTab(WebView tab) { windows.add(new Tab(tab)); pages.addView(tab,new FrameLayout.LayoutParams(-1,-1)); select(tab); }
     static void openSharedDraft(Activity sender, String draft) {
         sharedDrafts.addLast(draft);
         sender.startActivity(new Intent(Intent.ACTION_MAIN)
@@ -565,11 +691,14 @@ public final class MainActivity extends Activity {
     }
 
     private void select(WebView tab) {
-        if(tab==null || !windows.contains(tab)) return; web=tab;
-        for(WebView w:windows) w.setVisibility(w==tab?View.VISIBLE:View.GONE);
+        if(record(tab)==null) return;
+        Tab previous=record(web);
+        if(previous!=null) previous.idle=SystemClock.elapsedRealtime();
+        web=tab;
+        for(Tab w:windows) if(w.view!=null) w.view.setVisibility(w.view==tab?View.VISIBLE:View.GONE);
         updateTabs();
         if(tab!=home) tabScroll.post(() -> {
-            TabItem item=tabItems.get(tab); if(item==null || web!=tab)return;
+            TabItem item=tabItems.get(record(tab)); if(item==null || web!=tab)return;
             int left=item.container.getLeft()-dp(4),right=item.container.getRight()+dp(4);
             int scroll=tabScroll.getScrollX();
             if(left<scroll)tabScroll.smoothScrollTo(Math.max(0,left),0);
@@ -584,15 +713,19 @@ public final class MainActivity extends Activity {
         });
         menu.getMenu().add("下载文件").setOnMenuItemClickListener(item -> { openDownloadsPage(); return true; });
         menu.getMenu().add("AICT 语音通话").setOnMenuItemClickListener(item -> { toggleVoiceCall(); return true; });
+        menu.getMenu().add("内存管理").setOnMenuItemClickListener(item->{ memoryDialog(); return true; });
+        Tab current=record(web);
+        if (current!=null && web!=home) menu.getMenu().add(current.pinned?"取消固定此页":"固定此页，禁止休眠")
+            .setOnMenuItemClickListener(item->{current.pinned=!current.pinned;updateTabs();return true;});
         menu.show();
     }
 
     private void showAllTabs() {
-        ArrayList<WebView> openTabs = new ArrayList<>(windows);
+        ArrayList<Tab> openTabs = new ArrayList<>(windows);
         CharSequence[] labels = new CharSequence[openTabs.size()];
         for (int i = 0; i < openTabs.size(); i++) {
-            WebView tab = openTabs.get(i);
-            labels[i] = tab == home ? "Codex" : tabTitle(tab);
+            Tab tab = openTabs.get(i);
+            labels[i] = tab.view == home ? "Codex" : tab.label();
         }
         android.widget.ArrayAdapter<CharSequence> rows = new android.widget.ArrayAdapter<CharSequence>(
             this, android.R.layout.simple_list_item_single_choice, labels) {
@@ -605,11 +738,12 @@ public final class MainActivity extends Activity {
         };
         new AlertDialog.Builder(this)
             .setTitle("全部标签页")
-            .setSingleChoiceItems(rows, openTabs.indexOf(web), (dialog, position) -> {
+            .setSingleChoiceItems(rows, openTabs.indexOf(record(web)), (dialog, position) -> {
                 dialog.dismiss();
-                WebView tab = openTabs.get(position);
-                if (tab == home) openCodex();
-                else select(tab);
+                Tab tab = openTabs.get(position);
+                if (!windows.contains(tab)) return;
+                if (tab.view == home) openCodex();
+                else select(tab.wake());
             })
             .setNegativeButton("关闭", null)
             .show();
@@ -622,16 +756,16 @@ public final class MainActivity extends Activity {
         homeChip.setBackground(touchBackground(web==home?selected:Color.TRANSPARENT,12));
         homeLabel.setTextColor(web==home?accent:ink); homeChip.setSelected(web==home);
         updateNavigation();
-        for(WebView tab:windows) {
-            if(tab==home) continue;
+        for(Tab tab:windows) {
+            if(tab.view==home) continue;
             TabItem item=tabItems.get(tab);
             if(item==null){item=new TabItem(tab);tabItems.put(tab,item);tabs.addView(item.container);}
-            item.label.setText(tabTitle(tab)); item.label.setTextColor(tab==web?ink:muted);
-            item.container.setSelected(tab==web); item.container.setContentDescription(tabTitle(tab)+(tab==web?"，当前标签页":"，点击切换"));
-            item.pill.setBackground(touchBackground(tab==web?selected:Color.TRANSPARENT,12));
-            Bitmap favicon=tab.getFavicon(); if(favicon!=null)item.icon.setImageBitmap(favicon);else item.icon.setImageDrawable(new LineIcon("globe",tab==web?accent:muted));
-            item.close.setImageDrawable(new LineIcon("close",tab==web?accent:muted));
-            item.close.setContentDescription("关闭 "+tabTitle(tab));
+            item.label.setText(tab.label()); item.label.setTextColor(tab.view==web?ink:muted);
+            item.container.setSelected(tab.view==web); item.container.setContentDescription(tab.label()+(tab.view==web?"，当前标签页":"，点击切换"));
+            item.pill.setBackground(touchBackground(tab.view==web?selected:Color.TRANSPARENT,12));
+            Bitmap favicon=tab.view==null?null:tab.view.getFavicon(); if(favicon!=null)item.icon.setImageBitmap(favicon);else item.icon.setImageDrawable(new LineIcon("globe",tab.view==web?accent:muted));
+            item.close.setImageDrawable(new LineIcon("close",tab.view==web?accent:muted));
+            item.close.setContentDescription("关闭 "+tab.label());
         }
     }
 
@@ -809,16 +943,16 @@ public final class MainActivity extends Activity {
     @Override public void onConfigurationChanged(Configuration configuration){super.onConfigurationChanged(configuration);readPalette();applyPalette();}
     private final class TabItem {
         final FrameLayout container;final LinearLayout pill;final TextView label;final ImageView icon;final ImageButton close;
-        TabItem(WebView tab){
+        TabItem(Tab tab){
             container=new FrameLayout(MainActivity.this);LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(-2,-1);params.rightMargin=dp(4);container.setLayoutParams(params);
-            container.setOnClickListener(v->select(tab));
+            container.setOnClickListener(v->select(tab.wake()));
             pill=new LinearLayout(MainActivity.this);pill.setGravity(Gravity.CENTER_VERTICAL);pill.setPadding(dp(12),0,0,0);
             container.addView(pill,new FrameLayout.LayoutParams(-1,dp(36),Gravity.CENTER));
-            pill.setOnClickListener(v->select(tab));
+            pill.setOnClickListener(v->select(tab.wake()));
             icon=new ImageView(MainActivity.this);icon.setScaleType(ImageView.ScaleType.FIT_CENTER);pill.addView(icon,new LinearLayout.LayoutParams(dp(16),dp(16)));
             label=text("",12);label.setMinWidth(dp(36));label.setMaxWidth(dp(132));label.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
             LinearLayout.LayoutParams labelParams=new LinearLayout.LayoutParams(-2,-2);labelParams.leftMargin=dp(8);labelParams.rightMargin=dp(40);pill.addView(label,labelParams);
-            close=iconButton("close","关闭标签页",v->closePopup(tab));
+            close=iconButton("close","关闭标签页",v->closeTab(tab));
             // Full-height overlay keeps the close target larger than the visual pill.
             container.addView(close,new FrameLayout.LayoutParams(dp(40),-1,Gravity.RIGHT));
         }
@@ -898,7 +1032,7 @@ public final class MainActivity extends Activity {
         if (webPermission != null) webPermission.deny();
         if (locationCallback != null) locationCallback.invoke(locationOrigin,false,false);
         if (fileCallback != null) fileCallback.onReceiveValue(null);
-        for (WebView window : windows) { window.removeJavascriptInterface("AICTNative"); window.destroy(); }
+        for (Tab t : windows) if(t.view!=null) dispose(t.view);
         deliveringSharedDraft = false;
         windows.clear(); super.onDestroy();
     }

@@ -41,7 +41,7 @@ public final class NativeRuntime {
                             .put("visionService", VisionService.instance != null)
                             .put("paths", new JSONObject().put("files",context.getFilesDir().getAbsolutePath()).put("downloads",context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS).getAbsolutePath()))
                             .put("treeUri",context.getSharedPreferences("aict",Context.MODE_PRIVATE).getString("treeUri",null))
-                            .put("features",new JSONArray(new String[]{"script.execute","script.start","task.cancel","events","file.chunks","file.contentUri","download.resume","camera.capture","camera.video","ui.action","forward.open","forward.list","forward.close"}))
+                            .put("features",new JSONArray(new String[]{"script.execute","script.start","task.cancel","events","file.chunks","file.contentUri","download.resume","camera.capture","camera.video","ui.action","forward.open","forward.list","forward.close","render.waitIdle"}))
                             .put("autojsRuntime", autoJs() != null)));
                         break;
                     case "forward.open":
@@ -94,6 +94,9 @@ public final class NativeRuntime {
                         ScriptTasks.markAllCancelled();
                         Object service = engineService();
                         reply.send(ok(id, service.getClass().getMethod("stopAll").invoke(service)));
+                        break;
+                    case "render.waitIdle":
+                        RenderWatch.start(id, params, reply);
                         break;
                     case "accessibility.snapshot":
                         if (VisionService.instance == null) throw new IllegalStateException("Enable AIct Vision accessibility service");

@@ -20,7 +20,8 @@ public final class ScriptTasks {
         private final AtomicBoolean terminal = new AtomicBoolean();
         private volatile boolean cancelRequested;
         private volatile Object result=JSONObject.NULL;
-        private volatile JSONObject terminalResponse;
+        private volatile String terminalResponse;
+        private volatile boolean evicted;
         private volatile ScheduledFuture<?> deadline;
         Task(String id, boolean detached, NativeRuntime.Reply reply) { this.id=id; this.detached=detached; this.reply=reply; }
         public JSONObject info() throws JSONException { return new JSONObject().put("taskId",id).put("state",state).put("cancelRequested",cancelRequested).put("createdAt",createdAt); }
@@ -41,7 +42,7 @@ public final class ScriptTasks {
             if(deadline!=null) deadline.cancel(false);
             state=cancelRequested ? "cancelled" : response.optBoolean("ok") ? "completed" : "failed";
             if(cancelRequested)response=NativeRuntime.error(id,new InterruptedException("Cancellation requested; execution ended"));
-            terminalResponse=response;
+            result=JSONObject.NULL;
             NativeRuntime.Reply target=reply;
             if(target!=null) {
                 try {
@@ -52,7 +53,7 @@ public final class ScriptTasks {
                 } catch(Exception e) { android.util.Log.w("AICT","Result delivery failed",e); }
             }
             reply=null; execution=null;
-            trim();
+            cache(this,response);
         }
         private void interrupt() {
             Object e=execution;
@@ -76,17 +77,45 @@ public final class ScriptTasks {
     }
     public static JSONObject get(String id) throws Exception {
         Task task=TASKS.get(id);if(task==null)throw new IllegalArgumentException("Unknown task: "+id);
-        JSONObject info=task.info();if(task.terminalResponse!=null)info.put("response",task.terminalResponse);return info;
+        JSONObject info=task.info();String body=task.terminalResponse;
+        if(body!=null) info.put("response",new JSONObject(body));
+        else if(task.evicted) info.put("responseEvicted",true);
+        return info;
     }
     public static void markAllCancelled() { for(Task task:TASKS.values()) task.cancel(); }
     public static JSONArray list() throws Exception {
         JSONArray out=new JSONArray(); for(Task task:TASKS.values()) out.put(task.info()); return out;
     }
-    private static void trim() {
-        if(TASKS.size()<=128) return;
-        ArrayList<Task> done=new ArrayList<>();
-        for(Task task:TASKS.values()) if(task.terminal.get()) done.add(task);
-        done.sort(Comparator.comparingLong(t->t.createdAt));
-        for(Task task:done) { if(TASKS.size()<=128) break; TASKS.remove(task.id,task); }
+    private static final int LIMIT=8*1024*1024;
+    private static final ArrayDeque<Task> finished=new ArrayDeque<>();
+    private static int bytes;
+    public static synchronized int cacheBytes() { return bytes; }
+    private static void evict(Task t) {
+        if(t.terminalResponse==null) return;
+        bytes-=2*t.terminalResponse.length();
+        t.evicted=true;
+        t.terminalResponse=null;
+    }
+    public static synchronized void reduceCache(int limit) {
+        for(Task t:finished) {
+            if(bytes<=limit) break;
+            evict(t);
+        }
+    }
+    private static synchronized void cache(Task task,JSONObject response) {
+        Runtime r=Runtime.getRuntime();
+        long used=r.totalMemory()-r.freeMemory();
+        String body=used*100<r.maxMemory()*85 ? response.toString() : null;
+        if(body!=null && body.length()<=LIMIT/2) {
+            task.terminalResponse=body;
+            bytes+=2*body.length();
+        } else task.evicted=true;
+        finished.addLast(task);
+        while(finished.size()>128) {
+            Task oldest=finished.removeFirst();
+            evict(oldest);
+            TASKS.remove(oldest.id,oldest);
+        }
+        reduceCache(LIMIT);
     }
 }

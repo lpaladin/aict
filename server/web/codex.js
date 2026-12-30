@@ -6,7 +6,7 @@
   let localDevice, targetDevice, activityKnown = false;
   const answeringRequests = new WeakSet();
   let overlaySelection = null, openingOverlayThread = false;
-  const pending = new Map(), items = new Map();
+  const pending = new Map(), items = new Map(), turnErrors = new Map();
   const stream = $('messages');
   const emptyTemplate = $('empty').cloneNode(true);
   let followLatest = true, scrollFrame = null, pendingUpdate = false, submitting = false;
@@ -31,7 +31,7 @@
     if ($('empty')) { stream.scrollTop = 0; return; }
     if (force) { followLatest = true; pendingUpdate = false; }
     if (!followLatest) { pendingUpdate = true; syncJump(); return; }
-    if (scrollFrame !== null) return;
+    if (painting || scrollFrame !== null) return;
     scrollFrame = requestAnimationFrame(() => {
       scrollFrame = null;
       if (followLatest) { stream.scrollTop = stream.scrollHeight; pendingUpdate = false; }
@@ -39,11 +39,11 @@
     });
   }
   stream.addEventListener('scroll', () => {
-    followLatest = nearBottom();
+    followLatest = !archived && nearBottom();
     if (followLatest) pendingUpdate = false;
     syncJump();
   }, {passive: true});
-  $('jump-latest').onclick = () => scrollLatest(true);
+  $('jump-latest').onclick = () => archived ? openThread(thread).catch(fail) : scrollLatest(true);
   stream.addEventListener('load', event => { if (event.target.tagName === 'IMG' && followLatest) scrollLatest(); }, true);
   if (typeof ResizeObserver !== 'undefined') new ResizeObserver(() => { if (followLatest) scrollLatest(); }).observe(stream);
   function rpc(method, params = {}) {
@@ -158,7 +158,34 @@
     // turn/started is authoritative; a late RPC response must not resurrect a completed turn.
     return await startTurn(threadId, input, model, effort);
   }
-  function fail(error) { status(String(error.message || error), 'error'); }
+  function showConversationError(error, turnId) {
+    const detail = error?.message ?? (typeof error === 'object' ? JSON.stringify(error) : error);
+    const text = detail || '请稍后重试。';
+    let notice = turnId ? turnErrors.get(turnId) : stream.lastElementChild;
+    if (!turnId && notice?.classList.contains('conversation-error') &&
+        !notice.dataset.turnId && notice.lastElementChild.textContent === text) return;
+    $('empty')?.remove();
+    if (!turnId || !notice) {
+      notice = document.createElement('div');
+      notice.className = 'conversation-error';
+      notice.setAttribute('role', 'alert');
+      const title = document.createElement('strong');
+      title.textContent = '对话出错';
+      notice.append(title, document.createElement('div'));
+      stream.append(notice);
+      if (turnId) {
+        notice.dataset.turnId = turnId;
+        turnErrors.set(turnId, notice);
+      }
+    }
+    notice.lastElementChild.textContent = text;
+    boundLive();
+    scrollLatest();
+  }
+  function fail(error) {
+    showConversationError(error);
+    status('发生错误', 'error');
+  }
   function links(node, text) {
     node.replaceChildren();
     const re = /\[([^\]]+)\]\(([^\s)]+)\)|(https?:\/\/[^\s<>]+|\/artifacts\/[^\s<>]+)/g;
@@ -178,8 +205,48 @@
     if (window.AICTMarkdown) node.innerHTML = AICTMarkdown.render(text);
     else node.textContent = text; // Fail safely if an asset is unavailable.
   }
+  let archived = false, painting = false, pageVersion = 0;
+  function pageButton(label, query, top) {
+    const button = document.createElement('button');
+    button.textContent = label;
+    button.style.cssText = 'display:block;margin:12px auto;min-height:44px;padding:8px 18px;border-radius:22px';
+    button.onclick = () => openThread(thread, undefined, query).catch(fail);
+    if (top) { stream.querySelector('[data-older]')?.remove(); button.dataset.older = '1'; stream.prepend(button); }
+    else stream.append(button);
+  }
+  function boundLive() {
+    if (painting || archived) return;
+    const notices = stream.querySelectorAll('.conversation-error');
+    for (const notice of Array.from(notices).slice(0,-12)) {
+      turnErrors.delete(notice.dataset.turnId); notice.remove();
+    }
+    const cards = stream.querySelectorAll('article,.tool-card');
+    if (cards.length <= 60) return;
+    const anchor = cards[cards.length - 40];
+    const before = anchor.dataset.historyId;
+    if (!followLatest && anchor.getBoundingClientRect().top > stream.getBoundingClientRect().top) {
+      archived = true;
+      pendingUpdate = true;
+      syncJump();
+      pageButton('查看后续消息', {after:cards[cards.length-1].dataset.historyId}, false);
+      return;
+    }
+    if (!before) return;
+    const offset = anchor.getBoundingClientRect().top;
+    for (const card of cards) {
+      if (card === anchor) break;
+      const stack = card.closest('.action-stack');
+      items.delete(card.dataset.historyId);
+      card.remove();
+      if (stack && !stack.querySelector('.tool-card')) stack.remove();
+    }
+    if (anchor.closest('.action-stack')) updateActionStack(anchor);
+    pageButton('查看更早消息', {before}, true);
+    if (!followLatest) stream.scrollTop += anchor.getBoundingClientRect().top - offset;
+  }
   function resetMessages() {
-    items.clear(); stream.replaceChildren(); followLatest = true; pendingUpdate = false; syncJump();
+    pageVersion++; archived = false;
+    items.clear(); turnErrors.clear(); stream.replaceChildren(); followLatest = true; pendingUpdate = false; syncJump();
   }
   function welcome() {
     if (!stream.childNodes.length) { stream.append(emptyTemplate.cloneNode(true)); }
@@ -188,14 +255,14 @@
     $('empty')?.remove();
     let entry = items.get(id);
     if (!entry) {
-      const article = document.createElement('article'); article.className = role;
+      const article = document.createElement('article'); article.dataset.historyId = id; article.className = role;
       const small = document.createElement('small'); small.textContent = label;
       const body = document.createElement('div'); body.className = 'message-body'; article.append(small, body); stream.append(article);
       entry = {article, body, text: ''}; items.set(id, entry);
     }
     entry.text = text; role === 'user' ? links(entry.body, text) : markdown(entry.body, text);
     scrollLatest();
-    return entry;
+    boundLive(); return entry;
   }
   function appendToolCard(card) {
     const previous = stream.lastElementChild;
@@ -253,14 +320,18 @@
   }
 
   function renderItem(item) {
-    if (item.type === 'agentMessage') message(item.id, 'Codex', item.text || '');
+    if (item.type === 'turnFailure') return;
+    if (item.type === 'agentMessage') {
+      if (item.questions?.length) renderAsyncQuestions(item);
+      else message(item.id, 'Codex', item.text || '');
+    }
     else if (item.type === 'userMessage') message(item.id, '你', (item.content || []).map(c => c.text || (c.type === 'image' ? '[图片]' : '')).join('\n'), 'user');
     else {
       $('empty')?.remove();
       const id = 'tool-' + item.id;
       let detail = document.getElementById(id);
       if (!detail) {
-        detail = document.createElement('details'); detail.id = id; detail.className = 'tool-card';
+        detail = document.createElement('details'); detail.id = id; detail.dataset.historyId = item.id; detail.className = 'tool-card';
         const summary = document.createElement('summary');
         for (const cls of ['tool-icon', 'tool-name', 'tool-status', 'tool-chevron']) { const span = document.createElement('span'); span.className = cls; summary.append(span); }
         detail.append(summary, document.createElement('pre')); appendToolCard(detail);
@@ -277,7 +348,22 @@
       detail.querySelector('.tool-status').textContent = item.phase ? (item.phase === 'verifying' ? '校验中' : item.phase === 'completed' ? '已传输' : item.phase === 'failed' ? '失败' : item.phase === 'cancelled' ? '已取消' : '传输中') + ' · ' + Math.ceil((item.transferredBytes || 0) / 1024) + ' KB' : failed ? '失败' : busy ? '进行中' : '完成';
       detail.querySelector('.tool-chevron').textContent = '›';
       // No raw transfer payloads in the visible transcript.
-      detail.lastChild.textContent = item.type === 'commandExecution' ? [item.command, item.aggregatedOutput].filter(Boolean).join('\n\n') : JSON.stringify(item, null, 2);
+      const output = item.preview || (item.type === 'commandExecution' ? [item.command, item.aggregatedOutput].filter(Boolean).join('\n\n') : JSON.stringify(item, null, 2));
+      const pre = detail.lastChild;
+      pre.textContent = output.slice(0, 4096);
+      if (item.preview || output.length > 4096) {
+        const more = document.createElement('button'), version = pageVersion, itemId = item.id;
+        more.textContent = '查看完整内容';
+        more.onclick = async () => {
+          more.disabled = true;
+          try {
+            const result = await historyRead(thread, {detail:itemId});
+            if (version === pageVersion && more.isConnected) pre.textContent = JSON.stringify(result.item, null, 2);
+          } catch (error) { fail(error); more.disabled = false; }
+        };
+        pre.append('…', more);
+      }
+      boundLive();
       updateActionStack(detail);
       scrollLatest();
     }
@@ -289,6 +375,7 @@
     if (!entry) return;
     if ('name' in raw) entry.title = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : '未命名会话';
     for (const key of ['createdAt', 'updatedAt']) if (Number.isFinite(raw[key])) entry[key] = raw[key];
+    if (typeof raw.preview==='string') entry.preview=raw.preview.slice(0,500);
     entry.metadataLoaded = true;
   }
   const threadActionPending = new Set();
@@ -473,14 +560,66 @@
     $('session-current-title').textContent = session.threads.find(t=>t.id===thread)?.title || '未命名会话';
     if ($('session-dialog').open) renderThreadPicker();
   }
-  async function openThread(id, shouldOpen = () => true) {
+  function lastThreadKey() {
+    return 'aict-last-thread:' + JSON.stringify([localDevice, targetDevice]);
+  }
+  function rememberThread(id) {
+    try { localStorage.setItem(lastThreadKey(), id); } catch (_) {}
+  }
+  function restoredThread(threads) {
+    let saved;
+    try { saved = localStorage.getItem(lastThreadKey()); } catch (_) {}
+    return threads.find(entry => entry.id === thread)
+      || threads.find(entry => entry.id === saved)
+      || threads.find(entry => session.active?.[entry.id])
+      || threads[0];
+  }
+  // During a rolling upgrade an older gateway ignores the page argument.
+  // Slice its response immediately and retain only the requested window.
+  async function historyRead(id, page) {
+    const result = await rpc('thread/read', {threadId:id, includeTurns:true, page});
+    if (result.page || result.item) return result;
+    const rows = [];
+    for (const t of result.thread.turns || []) {
+      for (const item of t.items || []) rows.push([t, item]);
+      if (!t.items?.length && t.status === 'failed') rows.push([t, {id:'failed:'+t.id, type:'turnFailure'}]);
+    }
+    const cursor = page.before ?? page.after ?? page.detail;
+    const n = cursor == null ? rows.length : rows.findIndex(([, item]) => item.id === cursor);
+    if (n < 0) throw Error('历史记录已变化，请回到最新消息');
+    if (page.detail != null) return {item:rows[n][1]};
+    const start = page.after != null ? n + 1 : Math.max(0, n - 30);
+    const end = page.after != null ? Math.min(start + 30, rows.length) : n;
+    result.thread.turns = rows.slice(start, end).map(([t,item]) => ({
+      id:t.id, items:[item], error:t.error,
+      status:!t.items?.length || item === t.items[t.items.length-1] ? t.status : null
+    }));
+    result.page = {before:start ? rows[start]?.[1].id : null,
+                   after:end < rows.length ? rows[end-1]?.[1].id : null};
+    return result;
+  }
+  async function openThread(id, shouldOpen = () => true, page = {}) {
     const owner = session, connection = socket, selection = ++threadSelection;
-    const result = await rpc('thread/read', {threadId: id, includeTurns: true});
+    const result = await historyRead(id, page);
     if (session !== owner || socket !== connection || threadSelection !== selection || !owner.threads.some(entry => entry.id === id) || !shouldOpen()) return;
     mergeThreadMetadata(result.thread);
-    thread = id; turn = session.active?.[id]; renderExecutionMode(); resetMessages(); AICTUsage.select(targetDevice, thread, rpc);
-    for (const t of result.thread.turns || []) for (const item of t.items || []) renderItem(item);
-    welcome(); scrollLatest(true); threadOptions(); syncProgress(); status(turn ? 'Codex 正在处理你的请求' : '已连接 · 设备工作空间');
+    thread = id; rememberThread(thread); turn = session.active?.[id]; renderExecutionMode(); resetMessages(); AICTUsage.select(targetDevice, thread, rpc);
+    const {before, after} = result.page || {};
+    archived = !!after;
+    painting = true;
+    try {
+      if (before) pageButton('查看更早消息', {before}, true);
+      for (const t of result.thread.turns || []) {
+        for (const item of t.items || []) renderItem(item);
+        if (t.status === 'failed') showConversationError(t.error, t.id);
+      }
+      if (after) pageButton('查看后续消息', {after}, false);
+    } finally { painting = false; }
+    welcome();
+    followLatest = !archived && !page.after;
+    if (followLatest) scrollLatest(true);
+    else { stream.scrollTop = page.before ? stream.scrollHeight : 0; syncJump(); }
+    threadOptions(); syncProgress(); status(turn ? 'Codex 正在处理你的请求' : '已连接 · 设备工作空间');
   }
   async function openOverlayThread() {
     if (!overlaySelection || submitting || openingOverlayThread || !activityKnown) return;
@@ -518,7 +657,7 @@
     session.threads.unshift({id: r.thread.id, title: '新对话', createdAt:r.thread.createdAt,updatedAt:r.thread.updatedAt});
     mergeThreadMetadata(r.thread);
     if (threadSelection !== selection) { threadOptions(); return; }
-    thread = r.thread.id; turn = null; renderExecutionMode();
+    thread = r.thread.id; rememberThread(thread); turn = null; renderExecutionMode();
     AICTUsage.select(targetDevice, thread, rpc);
     resetMessages(); welcome(); threadOptions(); status('新对话 · 同一个设备工作空间');
     return thread;
@@ -569,7 +708,39 @@
     const title = session?.threads.find(entry => entry.id === id)?.title;
     label.textContent = '所属会话 · ' + (title || (id ? '未命名会话' : '未知'));
   }
-  function questionForm(req) {
+  function renderAsyncQuestions(item) {
+    const destination = thread, owner = session;
+    const key = 'aict-answered:' + destination + ':' + item.id;
+    const previous = items.get(item.id);
+    if (previous?.body.querySelector('.question-form')) return;
+    const entry = message(item.id, 'Codex', item.text || '');
+    if (sessionStorage.getItem(key)) return;
+    const questions = item.questions.map((q, id) => ({
+      id, question: q.title, isOther: true,
+      options: (q.options || []).map(label => ({label}))
+    }));
+    const form = questionForm({params: {questions}}, async ({answers}) => {
+      if (!destination || owner !== session || destination !== thread || archived ||
+          !activityKnown || socket?.readyState !== WebSocket.OPEN || submitting ||
+          creatingThread || threadActionPending.has(destination)) {
+        throw Error('请回到当前会话最新消息，连接就绪后重试');
+      }
+      const text = questions.map(q => q.question + '\n' + answers[q.id].answers[0]).join('\n\n');
+      submitting = true;
+      try {
+        await sendInput(destination, turn, [{type: 'text', text}], $('model').value || undefined, $('effort').value || undefined);
+      } finally {
+        submitting = false;
+      }
+      form.replaceWith(document.createTextNode(questions.map(q => q.question).join(' · ') + '（已提交）'));
+      try { sessionStorage.setItem(key, '1'); } catch {}
+      AICTAutoContinue.cancel(destination);
+    });
+    entry.body.replaceChildren(form);
+    scrollLatest();
+  }
+
+  function questionForm(req, respond = result => requestActions(req).respond(result)) {
     const form = document.createElement('form');
     form.className = 'question-form';
     const fields = req.params.questions.map((question, index) => {
@@ -638,7 +809,7 @@
       submit.disabled = true;
       error.hidden = true;
       try {
-        await requestActions(req).respond({answers});
+        await respond({answers});
       } catch (cause) {
         error.textContent = String(cause.message || cause);
         error.hidden = false;
@@ -647,6 +818,54 @@
       }
     };
     return form;
+  }
+  function approvalSummary(box, label, req) {
+    const p = req.params || {};
+    const command = req.method === 'item/commandExecution/requestApproval';
+    const files = req.method === 'item/fileChange/requestApproval';
+    const net = p.networkApprovalContext;
+    label.textContent = files ? '允许修改文件吗？' : command ?
+      (net?.host ? '允许命令访问网络吗？' : '允许运行这条命令吗？') : '请确认扩展请求';
+    const body = document.createElement('section');
+    body.style.cssText = 'overflow-wrap:anywhere;white-space:pre-wrap;line-height:1.55;margin:8px 0';
+    box.append(body);
+    function row(title, value) {
+      if (typeof value !== 'string' || !value.trim()) return;
+      const line = document.createElement('div');
+      const name = document.createElement('strong');
+      name.textContent = title ? title + '　' : '';
+      line.append(name, value);
+      body.append(line);
+    }
+    row('', p.reason || p.message || p.description);
+    if (!files && !command) row('请求类型', req.method);
+    row('访问地址', net?.host);
+    row('连接方式', net?.protocol);
+    row('工作目录', p.cwd);
+    row('申请写入的范围', p.grantRoot);
+    row('文件', p.path);
+    for (const change of Array.isArray(p.changes) ? p.changes : []) {
+      const type = change?.kind?.type || change?.type;
+      row(({add:'新增',delete:'删除',update:'修改'})[type] || '文件', change?.path);
+    }
+    const cmd = Array.isArray(p.command) ? p.command.join(' ') : p.command;
+    if (cmd && typeof cmd === 'string') {
+      const code = document.createElement('pre');
+      code.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;background:var(--code);padding:9px;border-radius:8px;max-height:110px;overflow:auto;margin:6px 0';
+      code.textContent = cmd;
+      body.append(code);
+    } else if (command) row('', '请求中没有提供具体命令。');
+    if (files && !p.path && !p.changes?.length) row('', '请求中没有列出具体文件。');
+    if (p.additionalPermissions) row('', '还申请了额外权限，请展开原始参数核对。');
+    const details = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = '查看原始参数';
+    summary.style.cssText = 'cursor:pointer;color:var(--muted);padding:5px 0';
+    const raw = document.createElement('pre');
+    raw.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px';
+    raw.textContent = JSON.stringify(p, null, 2);
+    details.append(summary, raw);
+    body.append(details);
   }
   let displayedQuestion;
   function showRequest() {
@@ -665,7 +884,7 @@
       box.append(questionForm(req));
       return;
     }
-    const pre = document.createElement('pre'); pre.textContent = JSON.stringify(req.params, null, 2); box.append(pre);
+    approvalSummary(box, label, req); box.scrollTop = 0;
     const {respond: submitResponse, switchMode: enableFullAccess} = requestActions(req);
     const canSwitchMode = !!enableFullAccess;
     const respond = result => submitResponse(result).catch(fail);
@@ -703,17 +922,42 @@
       const b = document.createElement('button'); b.textContent = '提交 JSON'; b.onclick = () => { try { respond(JSON.parse(input.value)); } catch (e) { fail(e); } }; box.append(b);
     }
   }
-  let voiceListener;
+  // The installed voice client retains its original thread ID for the call.
+  let voiceListener, voiceBinding, topicVoice;
+  const voiceId = () => voiceBinding?.target===thread ? voiceBinding.source : thread;
   function event(msg) {
     AICTAutoContinue.event(msg);
     AICTUsage.event(msg);
     const meta = msg.params || {};
+    if (msg.method === 'aict/topicStarting') {
+      if (topicVoice?.original===meta.sourceTurn) topicVoice.target=meta.target;
+      return;
+    }
+    if (msg.method === 'aict/topicFailed') {
+      if (topicVoice?.original===meta.sourceTurn) {
+        voiceListener?.({method:'turn/completed',params:{threadId:topicVoice.source,turn:{id:meta.sourceTurn,status:'failed'}}});
+        topicVoice=null;
+      }
+      if (thread===meta.threadId) status('新会话未能启动，原消息仍在当前对话中','error');
+      return;
+    }
+    if (msg.method === 'aict/openSession') { openRequestedSession(meta).catch(fail); return; }
     if (msg.method === 'aict/threadChanged') { applyThreadChange(meta); return; }
     if (msg.method === 'thread/name/updated') { mergeThreadMetadata({id:meta.threadId,name:meta.threadName ?? meta.name}); threadOptions(); updateRequestSession(); }
     if (msg.method === 'aict/autoApproveTurns') { autoApproveTurns = new Map(meta.turns); renderExecutionMode(); return; }
     updateActiveTurn(msg);
     if (msg.id === undefined && ['item/started', 'item/agentMessage/delta', 'item/completed', 'turn/completed', 'aict/disconnected'].includes(msg.method)) {
-      voiceListener?.(msg);
+      // The Android voice client is waiting for the original turn's completion.
+      if (voiceListener && msg.method==='turn/completed' && meta.newTopic && thread===meta.threadId) {
+        topicVoice={source:voiceId(),original:meta.turn.id};
+      } else if (topicVoice && topicVoice.target && meta.threadId===topicVoice.target) {
+        const relay={...meta,threadId:topicVoice.source,turnId:topicVoice.original};
+        if (meta.turn) relay.turn={...meta.turn,id:topicVoice.original};
+        if (msg.method==='turn/completed') topicVoice=null;
+        voiceListener?.({...msg,params:relay});
+      } else if (voiceBinding && meta.threadId===voiceBinding.target) {
+        voiceListener?.({...msg,params:{...meta,threadId:voiceBinding.source}});
+      } else if (!voiceBinding || meta.threadId!==voiceBinding.source) voiceListener?.(msg);
     }
     if (['turn/started','turn/completed'].includes(msg.method)) { const entry = session?.threads.find(t=>t.id===meta.threadId); if (entry) { entry.updatedAt = Math.floor(Date.now()/1000); threadOptions(); } }
     const p = msg.params || {};
@@ -733,6 +977,9 @@
       AICTProgress.update(p.threadId, (names[item.type] || '处理请求') + (item.tool ? ' · '+item.tool : ''));
     }
     if (p.threadId && p.threadId !== thread) return;
+    if (archived && (msg.method?.startsWith('item/') || msg.method === 'aict/transferProgress')) {
+      pendingUpdate = true; syncJump(); return;
+    }
     if (msg.method === 'item/agentMessage/delta') {
       const text = (items.get(p.itemId)?.text || '') + p.delta;
       AICTProgress.update(p.threadId, text);
@@ -740,7 +987,7 @@
     }
     if (msg.method === 'item/completed' || msg.method === 'item/started') renderItem(p.item);
     if (msg.method === 'item/commandExecution/outputDelta') {
-      const pre = document.getElementById('tool-' + p.itemId)?.lastChild; if (pre) { pre.textContent += p.delta; scrollLatest(); }
+      const pre = document.getElementById('tool-' + p.itemId)?.lastChild; if (pre) { if (pre.textContent.length < 4096) pre.append(p.delta.slice(0,4096-pre.textContent.length)); scrollLatest(); }
     }
     if (msg.method === 'aict/transferProgress') {
       renderItem({id: p.transferId, type: 'dynamicToolCall', tool: 'phone_call', arguments: {method: 'transfer.' + p.direction},
@@ -748,9 +995,20 @@
         transferredBytes: p.bytes, phase: p.phase, projectPath: p.projectPath, phonePath: p.phonePath});
     }
     if (msg.method === 'turn/started') { status('Codex 正在工作…'); }
-    if (msg.method === 'turn/completed' && !turn) { status(p.turn.status === 'completed' ? '已完成' : `${p.turn.status} · ${JSON.stringify(p.turn.error || '')}`); }
-    if (msg.method === 'error' || msg.method === 'aict/error') fail(p.message || p.error || JSON.stringify(p));
-    if (msg.method === 'aict/disconnected') { turn = null; status('Codex 进程已退出，请重连', 'error'); }
+    if (msg.method === 'turn/completed') {
+      const finished = p.turn;
+      if (finished.status === 'failed') {
+        if (finished.error || !turnErrors.has(finished.id)) showConversationError(finished.error, finished.id);
+        if (!turn) status('发生错误', 'error');
+      } else if (!turn) {
+        status(finished.status === 'completed' ? '已完成' : '已中断');
+      }
+    }
+    if (msg.method === 'error' || msg.method === 'aict/error') {
+      showConversationError(p.error || p.message || p, p.turnId);
+      if (!p.willRetry) status('发生错误', 'error');
+    }
+    if (msg.method === 'aict/disconnected') { turn = null; fail('Codex 进程已退出，请重连'); }
   }
   async function refreshDevices() {
     const response = await fetch('/api/devices', {cache: 'no-store'});
@@ -845,9 +1103,7 @@
               if (overlaySelection) await openOverlayThread();
               else if (session.threads.length) {
                 const threads = sortedThreads();
-                const selected = threads.find(entry => entry.id === thread)
-                  || threads.find(entry => session.active?.[entry.id])
-                  || threads[0];
+                const selected = restoredThread(threads);
                 await openThread(selected.id);
               }
               else await newThread();
@@ -885,6 +1141,27 @@
     }
     return true;
   };
+  async function openRequestedSession({threadId, target, draft, entry}) {
+    if (session && entry && entry.id===target && !session.threads.some(e=>e.id===target)) {
+      session.threads.unshift(entry);
+      threadOptions();
+    }
+    const owner=session, source=voiceId(), listener=voiceListener;
+    const ready=()=>owner===session && thread===threadId && !submitting && !turn &&
+      !$('prompt').value && !hasAttachments() && !overlaySelection && activityKnown;
+    if (!owner || thread!==threadId || !owner.threads.some(e=>e.id===target)) return;
+    if (!ready()) { status(entry ? '新话题已在独立会话中处理，当前输入已保留' : '有未完成的输入或任务，已保留当前对话'); return; }
+    await openThread(target,ready);
+    if (thread!==target || session!==owner) return;
+    if (listener && listener===voiceListener)
+      voiceBinding=source===target ? null : {source,target};
+    if (draft && !$('prompt').value) {
+      $('prompt').value=draft;
+      resizePrompt();
+      status('已切换对话，请确认草稿后发送');
+    }
+  }
+
   $('composer').onsubmit = async e => {
     e.preventDefault();
     const text = $('prompt').value.trim();
@@ -901,9 +1178,15 @@
       status('正在打开对话，请稍后发送', 'ready');
       return;
     }
+    if (archived) {
+      const destination = thread;
+      try { await openThread(thread); } catch (error) { fail(error); return; }
+      if (archived || submitting || thread !== destination) return;
+    }
     submitting = true; $('target-device').disabled = true; scrollLatest(true);
     $('send').disabled = true; syncVoiceButton();
     try {
+      const destinationSession=session, destinationThread=thread;
       const input = [], uploads = [...sharedAttachments];
       for (const file of sharedAttachments) {
         if (file.mime?.startsWith('image/')) input.push({type: 'localImage', path: session.cwd + '/' + file.projectPath});
@@ -919,11 +1202,12 @@
       }
       const attachmentText = uploads.length ? '\n\n[已上传到当前 project 的附件；仅路径和元数据，不含文件内容]\n' + uploads.map(f => `${f.projectPath} (${f.bytes} bytes, SHA-256 ${f.sha256})`).join('\n') + '\n如需传回手机，使用 phone_call transfer.toPhone；禁止把分块/Base64读进上下文用于传输。' : '';
       input.unshift({type: 'text', text: (text || '请查看我上传的附件。') + attachmentText});
+      if (session!==destinationSession || thread!==destinationThread) throw Error('会话已切换，消息未发送');
       await sendInput(thread, turn, input, $('model').value || undefined, $('effort').value || undefined);
       AICTAutoContinue.cancel(thread);
       const entry = session.threads.find(t => t.id === thread); if (entry) { entry.updatedAt = Math.floor(Date.now()/1000); threadOptions(); }
       sharedAttachments.length = 0;
-      $('prompt').value = ''; $('images').value = ''; $('photos').value = ''; $('prompt').required = true; resizePrompt(); renderAttachments();
+      if ($('prompt').value.trim()===text) $('prompt').value = ''; $('images').value = ''; $('photos').value = ''; $('prompt').required = true; resizePrompt(); renderAttachments();
     } catch (e) { fail(e); } finally { submitting = false; $('target-device').disabled = false; openOverlayThread(); $('send').disabled = false; syncVoiceButton(); }
   };
   $('stop').onclick = () => { AICTAutoContinue.cancel(thread); if (turn) rpc('turn/interrupt', {threadId: thread, turnId: turn}).catch(fail); };
@@ -996,18 +1280,28 @@
       });
       return 'pending';
     },
-    current: () => activityKnown && socket?.readyState === WebSocket.OPEN && localDevice === targetDevice ? thread : null,
+    current: () => activityKnown && socket?.readyState === WebSocket.OPEN && localDevice === targetDevice ? voiceId() : null,
     subscribe: listener => { voiceListener = listener; },
-    unsubscribe: listener => { if (voiceListener === listener) voiceListener = null; },
+    unsubscribe: listener => { if (voiceListener === listener) { voiceListener = null; voiceBinding = null; topicVoice = null; } },
     send: async (id, text) => {
-      if (id !== window.aictVoiceChat.current() || submitting || session.active?.[id]) {
+      if (id !== window.aictVoiceChat.current() || submitting) {
         throw Error('当前对话正在处理另一条消息，请稍后再通话');
       }
-      const result = await startTurn(id, [{type: 'text', text: '以下是用户说的话，由语音自动转写，可能有识别错误。\n' + text}], $('model').value || undefined, $('effort').value || undefined);
-      if (!result.turn?.id) throw Error('模型未能开启语音对话');
-      return result.turn.id;
+      submitting=true;
+      try {
+        if (session.active?.[thread]) throw Error('当前对话正在处理另一条消息，请稍后再通话');
+        const result = await startTurn(thread, [{type: 'text', text: '以下是用户说的话，由语音自动转写，可能有识别错误。\n' + text}], $('model').value || undefined, $('effort').value || undefined);
+        if (!result.turn?.id) throw Error('模型未能开启语音对话');
+        return result.turn.id;
+      } finally { submitting=false; openOverlayThread(); }
     },
-    interrupt: (id, turnId) => rpc('turn/interrupt', {threadId: id, turnId})
+    interrupt: (id, turnId) => {
+      if (topicVoice?.original===turnId) {
+        const target=topicVoice.target, active=session?.active?.[target];
+        return active ? rpc('turn/interrupt',{threadId:target,turnId:active}) : Promise.resolve();
+      }
+      return rpc('turn/interrupt', {threadId: voiceBinding?.source===id ? voiceBinding.target : id, turnId});
+    }
   };
   connect();
 })();

@@ -90,6 +90,45 @@ AICT 同时在可信页面注入 SDK；页面仅在该手机容器中才有原�
 '''
 
 
+def mobile_page(raw, query):
+    """Page by item, even when one turn contains thousands of tool calls."""
+    rows = [(turn, item) for turn in raw.get('turns', []) for item in (turn.get('items') or ([{'id':'failed:'+turn['id'],'type':'turnFailure'}] if turn.get('status')=='failed' else []))]
+    before, after, detail = (query.get(key) for key in ('before', 'after', 'detail'))
+    if sum(x is not None for x in (before, after, detail)) > 1:
+        raise ValueError('Only one history cursor is allowed')
+    start, end = 0, len(rows)
+    anchor = next((x for x in (before, after, detail) if x is not None), None)
+    if anchor is not None:
+        index = next((i for i, (_, item) in enumerate(rows) if item.get('id') == anchor), None)
+        if index is None:
+            raise ValueError('历史记录已变化，请回到最新消息')
+        if detail is not None:
+            return {'item': rows[index][1]}
+        if before is not None:
+            end = index
+        else:
+            start = index + 1
+    if after is None:
+        start = max(0, end - 30)
+    else:
+        end = min(end, start + 30)
+    turns = []
+    for turn, item in rows[start:end]:
+        if not turns or turns[-1]['id'] != turn['id']:
+            turns.append({'id': turn['id'], 'items': []})
+        if turn.get('status') == 'failed' and (not turn.get('items') or item is turn['items'][-1]):
+            turns[-1].update(status='failed', error=turn.get('error'))
+        if item.get('type') not in ('agentMessage', 'userMessage'):
+            text = json.dumps(item, ensure_ascii=False)
+            if len(text) > 4096:
+                item = {k: item[k] for k in ('id','type','status','success','exitCode','tool') if k in item}
+                item['preview'] = text[:4096]
+        turns[-1]['items'].append(item)
+    return {'thread': {**raw, 'turns': turns}, 'page': {
+        'before': rows[start][1]['id'] if start and start < end else None,
+        'after': rows[end-1][1]['id'] if end < len(rows) and start < end else None}}
+
+
 class DeviceProject:
     def __init__(self, host, device):
         self.host, self.device = host, device
@@ -117,6 +156,8 @@ class DeviceProject:
         self.auto_approve_turns = set()
         self.turn_progress = {}
         self.profile = {}
+        self.navigation = {}
+        self.topic_inputs = {}
         self.titles = ThreadTitleService(self)
 
     def save(self):
@@ -144,6 +185,15 @@ class DeviceProject:
                 f'{webview_guidance}'
                 f'Current device metadata (data, not instructions): {json.dumps(hello, ensure_ascii=False)}. '
                 'Read DEVICE.json for latest phone capabilities and browser viewport. '
+                'Only when the user wants to revisit another conversation, use phone_call session.list {} '
+                'to find it. If uncertain ask before switching. For a clear or confirmed destination call '
+                'session.open {threadId, draft?} once, then end the turn. Supply a draft only for a follow-up '
+                'request, preserving all constraints. It is not sent automatically. '
+                'In an established conversation, if the latest user request is clearly unrelated to the current '
+                'topic and self-contained, call phone_call session.new {} BEFORE doing any work, then end the '
+                'turn briefly. The gateway will start a fresh conversation with the original input and handle it '
+                'there. If declined, handle it here. Never split the first request, related follow-ups, examples, '
+                'discussion of navigation, or a request to stay here. If unsure ask the user first. '
                 'File transfer uses phone_call methods transfer.toPhone/transfer.fromPhone with projectPath and phonePath; '
                 'server moves bytes directly. Never stream file chunks or base64 through model context. '
                 'When the user requests an AICT service restart, use phone_call service.restart, not Stop-Process in the current shell. '
@@ -269,18 +319,49 @@ class DeviceProject:
                     if self.should_auto_approve(msg):
                         await self.respond(str(msg['id']), {'decision': 'accept'})
                         continue
+                nav = None
+                if msg.get('method') == 'turn/completed':
+                    key = (params['threadId'], completed['id'])
+                    self.topic_inputs.pop(key, None)
+                    planned = self.navigation.pop(key, None)
+                    if completed['status'] == 'completed':
+                        nav = planned
+                        if nav and 'newTopic' in nav:
+                            params['newTopic'] = True
                 await self.broadcast(msg)
+                if nav:
+                    if 'newTopic' in nav:
+                        self.spawn(self.continue_topic(key, nav['newTopic']))
+                    else:
+                        await self.broadcast({'method':'aict/openSession', 'params':nav})
         except Exception as exc:
             await self.broadcast({'method': 'aict/error', 'params': {'message': str(exc)}})
         finally:
             for future in list(self.pending.values()):
                 if not future.done():
                     future.set_exception(ConnectionError('Codex app-server disconnected'))
+            self.navigation.clear()
+            self.topic_inputs.clear()
             self.titles.disconnect()
             self.active.clear()
             self.auto_approve_turns.clear()
             self.requests.clear()
             await self.broadcast({'method': 'aict/disconnected', 'params': {}})
+
+    async def continue_topic(self, key, original):
+        source, turn_id = key
+        meta = {'threadId':source, 'sourceTurn':turn_id}
+        try:
+            self.owns(source)
+            created = await self.dispatch('thread/start', {'model':original.get('model')})
+            target = created['thread']['id']
+            meta['target'] = target
+            await self.broadcast({'method':'aict/topicStarting', 'params':dict(meta)})
+            await self.dispatch('turn/start', dict(original, threadId=target))
+            entry = next(e for e in self.state['threads'] if e['id']==target)
+            await self.broadcast({'method':'aict/openSession', 'params':dict(meta, entry=dict(entry))})
+        except Exception:
+            await self.broadcast({'method':'aict/topicFailed', 'params':meta})
 
     async def phone_tool(self, msg):
         try:
@@ -290,7 +371,37 @@ class DeviceProject:
             args = params['arguments']
             if isinstance(args, str):
                 args = json.loads(args)
-            if args.get('method') == 'service.restart':
+            if args.get('method') == 'session.new':
+                source = params['threadId']
+                self.owns(source)
+                key = (source, params.get('turnId') or self.active.get(source))
+                original = self.topic_inputs.get(key)
+                if not original or self.active.get(source) != key[1] or key in self.navigation:
+                    raise ValueError('Cannot split this turn. Continue here without retrying.')
+                self.navigation[key] = {'newTopic':original}
+                result = {'ok':True, 'result':{'queued':True, 'instruction':'End this turn. The original request will run in the new conversation.'}}
+            elif args.get('method') in ('session.list', 'session.open'):
+                source = params['threadId']
+                self.owns(source)
+                entries = [e for e in self.state['threads'] if e['id'] != source and e.get('persisted', True)]
+                if args['method'] == 'session.list':
+                    rows = [{'threadId':e['id'], 'title':e.get('title'),
+                             'updatedAt':e.get('lastActivityAt') or e.get('updatedAt') or 0}
+                            for e in entries]
+                    result = {'ok':True, 'result':sorted(rows, key=lambda e:e['updatedAt'], reverse=True)}
+                else:
+                    options = args['params']
+                    target, draft = options['threadId'], options.get('draft', '')
+                    turn = params.get('turnId') or self.active.get(source)
+                    if not turn or self.active.get(source) != turn:
+                        raise ValueError('当前请求已失效')
+                    if not any(e['id'] == target for e in entries) or not isinstance(draft,str):
+                        raise ValueError('无效的目标会话或草稿')
+                    if (source, turn) in self.navigation:
+                        raise ValueError('本轮已安排会话切换')
+                    self.navigation[(source,turn)] = {'threadId':source,'target':target,'draft':draft}
+                    result = {'ok':True,'result':{'queued':True,'autoSend':False}}
+            elif args.get('method') == 'service.restart':
                 result = {'ok': True, 'result': schedule_restart(getattr(self.host.gateway, 'config', {}).get('http_port'))}
             elif args.get('method', '').startswith('transfer.'):
                 owner = (params.get('threadId'), params.get('turnId') or self.active.get(params.get('threadId')))
@@ -460,7 +571,14 @@ class DeviceProject:
                 request['sandboxPolicy'] = {'type': 'dangerFullAccess' if full_access else 'workspaceWrite'}
             if method == 'turn/interrupt':
                 self.cancel_transfers(params['threadId'], params['turnId'])
+            if method == 'turn/start':
+                established = next(e for e in self.state['threads'] if e['id']==params['threadId']).get('persisted', True)
             result = await self.rpc(method, request)
+            if method == 'turn/steer':
+                key = (params['threadId'], params.get('expectedTurnId'))
+                self.topic_inputs.pop(key, None)
+                if 'newTopic' in self.navigation.get(key, {}):
+                    self.navigation.pop(key)
             if method == 'thread/read':
                 entry = next(t for t in self.state['threads'] if t['id'] == params['threadId'])
                 raw = result['thread']
@@ -479,6 +597,8 @@ class DeviceProject:
                     if key in raw: entry[key] = raw[key]
                 if raw.get('name'): entry['title'] = raw['name']
                 self.save()
+                if params.get('includeTurns') and isinstance(params.get('page'), dict):
+                    return mobile_page(raw, params['page'])
             if method in {'turn/start', 'turn/steer'}:
                 entry = next(t for t in self.state['threads'] if t['id'] == params['threadId'])
                 entry['lastActivityAt'] = int(time.time())
@@ -490,6 +610,11 @@ class DeviceProject:
                 if started.get('status') == 'inProgress' and started['id'] not in self.turn_progress:
                     self.active.setdefault(thread_id, started['id'])
                 entry = next(t for t in self.state['threads'] if t['id'] == thread_id)
+                # Only an accepted standalone turn can move. Retain the actual payload,
+                # never model-authored text. First turns cannot recursively split.
+                if established and started.get('id') and self.active.get(thread_id)==started['id']:
+                    self.topic_inputs[(thread_id,started['id'])] = {
+                        k:params[k] for k in ('input','model','effort','executionMode') if k in params}
                 entry['persisted'] = True
                 if not entry.get('name'):
                     self.spawn(self.titles.ensure(params['threadId'], params.get('input', [])))
@@ -577,7 +702,7 @@ class CodexMobile:
         project.clients.add(ws)
         await ws.send_json({'session': {'device': device, 'projectId': project.key, 'cwd': str(project.cwd),
                                       'threads': project.state['threads'], 'active': project.active,
-                                      'threadActions': True,
+                                      'threadActions': True, 'sessionNavigation': True, 'newTopic': True,
                                       'requests': list(project.requests.values()), 'autoApproveTurns': list(project.auto_approve_turns)}})
         try:
             async for frame in ws:
